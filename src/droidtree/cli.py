@@ -11,6 +11,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from droidtree import __version__
+from droidtree.analyzers.version_detection import detect_android_version
 from droidtree.core.cache import JsonCache
 from droidtree.core.config import Settings
 from droidtree.core.discovery import discover_device, normalize_codename
@@ -18,12 +19,29 @@ from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
+from droidtree.models.version import (
+    EvidenceLevel,
+    MaintenanceStatus,
+    VersionReport,
+)
 
 _CLASS_STYLES = {
     RepoClassification.OFFICIAL: "green",
     RepoClassification.COMMUNITY: "cyan",
     RepoClassification.PERSONAL: "yellow",
     RepoClassification.UNVERIFIED: "red",
+}
+_STATUS_STYLES = {
+    MaintenanceStatus.ACTIVE: "green",
+    MaintenanceStatus.STALE: "yellow",
+    MaintenanceStatus.ABANDONED: "red",
+    MaintenanceStatus.UNKNOWN: "dim",
+}
+_EVIDENCE_STYLES = {
+    EvidenceLevel.VERIFIED: "green",
+    EvidenceLevel.INFERRED_BRANCH: "cyan",
+    EvidenceLevel.INFERRED_BUILD_FILE: "yellow",
+    EvidenceLevel.ESTIMATED: "magenta",
 }
 
 app = typer.Typer(
@@ -112,6 +130,153 @@ def search(
     if result.fatal_error:
         err_console.print(f"[red]GitHub error:[/red] {escape(result.fatal_error)}")
         raise typer.Exit(1)
+
+
+@app.command("versions")
+def versions(
+    repository: str = typer.Argument(
+        ..., help="Repository as owner/name, e.g. LineageOS/android_device_xiaomi_garnet"
+    ),
+    branch: str | None = typer.Option(
+        None, "--branch", "-b", help="Branch to analyze (default: repository default branch)."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+    max_branch_lookups: int = typer.Option(
+        10,
+        "--max-branch-lookups",
+        min=1,
+        max=50,
+        help="Maximum branches whose latest commit is fetched (GitHub API budget).",
+    ),
+) -> None:
+    """Detect a repository's target Android version, branch versions and maintenance status."""
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            report = detect_android_version(
+                repository,
+                client,
+                branch=branch,
+                max_branch_lookups=max_branch_lookups,
+            )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    _render_version_report(report)
+
+
+def _render_version_report(report: VersionReport) -> None:
+    lines = [f"Repository: [bold]{escape(report.repository)}[/bold]"]
+    default_tag = " (default)" if report.selected_branch == report.default_branch else ""
+    lines.append(f"Selected branch: [bold]{escape(report.selected_branch)}[/bold]{default_tag}")
+
+    if report.android_version is not None and report.evidence_level is not None:
+        style = _EVIDENCE_STYLES[report.evidence_level]
+        target = (
+            f"[bold]Android {report.android_version}[/bold] — "
+            f"[{style}]{report.evidence_level.label}[/{style}]"
+        )
+    else:
+        target = "[yellow]Could not determine[/yellow]"
+    lines.append(f"Target Android version: {target}")
+
+    if report.latest_branch_android_version is not None:
+        lines.append(
+            f"Latest Android version across branches: Android {report.latest_branch_android_version}"
+        )
+
+    if report.last_maintained_version is not None:
+        when = (
+            f" (last commit {report.last_maintained_at.strftime('%Y-%m-%d')})"
+            if report.last_maintained_at
+            else ""
+        )
+        lines.append(f"Last maintained: Android {report.last_maintained_version}{when}")
+
+    status_style = _STATUS_STYLES[report.status]
+    lines.append(
+        f"Maintenance status: [{status_style}]{report.status.label}[/{status_style}] — "
+        f"{escape(report.status_reason)}"
+    )
+    if report.outdated:
+        lines.append(
+            f"Outdated: [yellow]yes[/yellow] — {escape(report.outdated_reason or '')}"
+        )
+    else:
+        lines.append("Outdated: no" if report.latest_branch_android_version is not None else "Outdated: unknown")
+
+    if report.last_commit_at is not None:
+        subject = escape(report.last_commit_subject) if report.last_commit_subject else ""
+        lines.append(
+            f"Last commit on selected branch: {report.last_commit_at.strftime('%Y-%m-%d')}"
+            + (f" — {subject}" if subject else "")
+        )
+    console.print(Panel("\n".join(lines), title="Version Assessment", expand=False))
+
+    table = Table(title="Branches", title_justify="left")
+    table.add_column("Branch", no_wrap=True)
+    table.add_column("Android Version", no_wrap=True)
+    table.add_column("Version Evidence", overflow="fold")
+    table.add_column("Last Commit", no_wrap=True)
+    table.add_column("Last Commit Subject", overflow="fold")
+    for info in report.branches:
+        name = escape(info.name) + (" [dim](default)[/dim]" if info.is_default else "")
+        version = f"Android {info.android_version}" if info.android_version else "[dim]—[/dim]"
+        evidence = (
+            escape(info.branch_inference) if info.branch_inference else "[dim]—[/dim]"
+        )
+        if info.last_commit_at is not None:
+            last_commit = info.last_commit_at.strftime("%Y-%m-%d")
+        elif info.commit_lookup_skipped:
+            last_commit = f"[dim]{escape(info.commit_lookup_skipped)}[/dim]"
+        else:
+            last_commit = "[dim]—[/dim]"
+        subject = (
+            escape(info.last_commit_subject) if info.last_commit_subject else "[dim]—[/dim]"
+        )
+        table.add_row(name, version, evidence, last_commit, subject)
+    console.print(table)
+
+    if report.evidences:
+        evidence_lines: list[str] = []
+        for evidence in report.evidences:
+            style = _EVIDENCE_STYLES[evidence.level]
+            version = (
+                f"Android {evidence.android_version} — " if evidence.android_version else ""
+            )
+            evidence_lines.append(
+                f"[{style}]{evidence.level.label}[/{style}] ({escape(evidence.source)}): "
+                f"{version}{escape(evidence.detail)}"
+            )
+        console.print(
+            Panel("\n".join(evidence_lines), title="Evidence", title_align="left", expand=False)
+        )
+
+    all_notes = []
+    if report.shipping_api_note:
+        all_notes.append(report.shipping_api_note)
+    all_notes.extend(report.notes)
+    if all_notes:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(note)}" for note in all_notes),
+                title="Notes",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+
+    console.print(Panel(escape(report.summary), title="Summary", border_style="cyan", expand=False))
 
 
 def _render_discovery(result: DiscoveryResult, *, explain: bool = False) -> None:

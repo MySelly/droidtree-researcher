@@ -130,3 +130,96 @@ def test_search_explain_shows_classification_and_factors(tmp_path, monkeypatch) 
     assert "Official" in result.output
     assert "Why:" in result.output
     assert "Established organisation" in result.output
+
+
+# ---------------------------------------------------------------- versions command
+
+
+class _FakeVersionGitHubClient:
+    repo: dict = {}
+    branches: list[dict] = []
+    commits: dict[str, list[dict]] = {}
+    files: dict[str, str] = {}
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def get_repository(self, full_name: str):
+        return _FakeVersionGitHubClient.repo
+
+    def get_branches(self, full_name: str):
+        return _FakeVersionGitHubClient.branches
+
+    def get_commits(self, full_name: str, ref=None, *, per_page: int = 1):
+        return _FakeVersionGitHubClient.commits.get(ref or "", [])[:per_page]
+
+    def get_raw_file(self, full_name: str, ref: str, path: str):
+        return _FakeVersionGitHubClient.files.get(path)
+
+
+def _commit_item(days_ago: int, message: str) -> dict:
+    from datetime import datetime, timedelta, timezone
+
+    when = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+    return {
+        "sha": "abcdef1234567",
+        "commit": {"message": message, "committer": {"date": when}},
+    }
+
+
+def test_versions_renders_report(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _FakeVersionGitHubClient)
+    _FakeVersionGitHubClient.repo = {"default_branch": "lineage-22.2", "pushed_at": None}
+    _FakeVersionGitHubClient.branches = [
+        {"name": "lineage-22.2", "commit": {"sha": "abcdef"}},
+        {"name": "lineage-21", "commit": {"sha": "123456"}},
+    ]
+    _FakeVersionGitHubClient.commits = {
+        "lineage-22.2": [_commit_item(10, "fix camera")],
+        "lineage-21": [_commit_item(400, "old")],
+    }
+    _FakeVersionGitHubClient.files = {
+        "AndroidProducts.mk": "PRODUCT_MAKEFILES := $(LOCAL_DIR)/lineage_garnet.mk\n",
+        "lineage_garnet.mk": 'BuildFingerprint="X/Y/garnet:15/ID/INC:user/keys"\n',
+    }
+
+    result = runner.invoke(
+        app, ["versions", "LineageOS/android_device_xiaomi_garnet"]
+    )
+    assert result.exit_code == 0
+    assert "Android 15" in result.output
+    assert "Verified" in result.output
+    assert "Branches" in result.output
+    assert "lineage-22.2" in result.output
+
+
+def test_versions_invalid_repo_exits_2(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["versions", "not-a-repo"])
+    assert result.exit_code == 2
+    assert "Invalid repository name" in result.output
+
+
+def test_versions_github_error_exits_1(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.core.github import GitHubNotFoundError
+
+    class NotFoundClient(_FakeVersionGitHubClient):
+        def get_repository(self, full_name: str):
+            raise GitHubNotFoundError("Not Found")
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "GitHubClient", NotFoundClient)
+    result = runner.invoke(app, ["versions", "o/r"])
+    assert result.exit_code == 1
+    assert "GitHub error" in result.output

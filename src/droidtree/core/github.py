@@ -13,17 +13,22 @@ from __future__ import annotations
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
+from urllib.parse import quote
 
 import httpx
 
 from droidtree.core.cache import JsonCache
 
 API_BASE = "https://api.github.com"
+RAW_BASE = "https://raw.githubusercontent.com"
 USER_AGENT = "DroidTree-Researcher"
 
 # Search results change slowly; a longer TTL saves precious search quota.
 SEARCH_CACHE_TTL = 60 * 60  # 1 hour
 REPO_CACHE_TTL = 24 * 60 * 60  # 24 hours
+BRANCH_CACHE_TTL = 6 * 60 * 60  # 6 hours
+COMMIT_CACHE_TTL = 6 * 60 * 60  # 6 hours
+RAW_CACHE_TTL = 6 * 60 * 60  # 6 hours
 
 RETRYABLE_STATUS = {502, 503, 504}
 
@@ -79,6 +84,14 @@ class GitHubClient:
             timeout=timeout,
             transport=transport,
         )
+        # Separate client for raw.githubusercontent.com: the API token is not
+        # needed there and must not be sent to a different host.
+        self._raw_client = httpx.Client(
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            transport=transport,
+            follow_redirects=True,
+        )
         self._cache = cache
         self._refresh = refresh
         self._max_retries = max_retries
@@ -94,6 +107,7 @@ class GitHubClient:
 
     def close(self) -> None:
         self._client.close()
+        self._raw_client.close()
 
     # ------------------------------------------------------------------ public
 
@@ -121,6 +135,76 @@ class GitHubClient:
             cache_key=f"repo:{full_name.lower()}",
             ttl=REPO_CACHE_TTL,
         )
+
+    def get_branches(self, full_name: str, *, per_page: int = 100) -> list[dict[str, Any]]:
+        """List branches (name and head commit SHA)."""
+        return self._cached_get(
+            f"/repos/{full_name}/branches",
+            params={"per_page": per_page},
+            cache_key=f"branches:{full_name.lower()}:{per_page}",
+            ttl=BRANCH_CACHE_TTL,
+        )
+
+    def get_commits(
+        self, full_name: str, ref: str | None = None, *, per_page: int = 1
+    ) -> list[dict[str, Any]]:
+        """List recent commits for ``ref`` (newest first)."""
+        params: dict[str, Any] = {"per_page": per_page}
+        if ref:
+            params["sha"] = ref
+        return self._cached_get(
+            f"/repos/{full_name}/commits",
+            params=params,
+            cache_key=f"commits:{full_name.lower()}:{ref or 'default'}:{per_page}",
+            ttl=COMMIT_CACHE_TTL,
+        )
+
+    def get_raw_file(self, full_name: str, ref: str, path: str) -> str | None:
+        """Fetch a file's text from raw.githubusercontent.com, or ``None`` if 404.
+
+        Raw content does not consume the REST API rate limit (and needs no
+        token for public repositories), which makes it ideal for reading build
+        files such as BoardConfig.mk.
+        """
+        cache_key = f"raw:{full_name.lower()}:{ref}:{path}"
+        if self._cache is not None and not self._refresh:
+            cached = self._cache.get("github_raw", cache_key)
+            if isinstance(cached, dict) and "present" in cached:
+                return cached.get("content") if cached["present"] else None
+
+        url = f"{RAW_BASE}/{full_name}/{quote(ref, safe='')}/{path}"
+        attempt = 0
+        while True:
+            try:
+                response = self._raw_client.get(url)
+            except httpx.HTTPError as exc:
+                if attempt < self._max_retries:
+                    attempt += 1
+                    self._sleep(2 ** attempt)
+                    continue
+                raise GitHubNetworkError(
+                    f"Network error fetching raw file {full_name}@{ref}/{path}: {exc}"
+                ) from exc
+
+            if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
+                attempt += 1
+                self._sleep(2 ** attempt)
+                continue
+
+            if response.status_code == 404:
+                self._cache_set_raw(cache_key, {"present": False, "content": None})
+                return None
+            if response.is_success:
+                text = response.text
+                self._cache_set_raw(cache_key, {"present": True, "content": text})
+                return text
+            raise GitHubError(
+                f"Failed to fetch raw file {full_name}@{ref}/{path}: HTTP {response.status_code}"
+            )
+
+    def _cache_set_raw(self, cache_key: str, payload: dict[str, Any]) -> None:
+        if self._cache is not None:
+            self._cache.set("github_raw", cache_key, payload, RAW_CACHE_TTL)
 
     # ----------------------------------------------------------------- internal
 

@@ -200,3 +200,73 @@ def test_plain_403_is_auth_error_not_rate_limit() -> None:
     with make_client(handler) as client:
         with pytest.raises(GitHubAuthError):
             client.search_repositories("q")
+
+
+# ------------------------------------------------------- branches/commits/raw
+
+
+def test_get_branches_and_commits() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/branches"):
+            return httpx.Response(200, json=[{"name": "main", "commit": {"sha": "abc"}}])
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "sha": "abc",
+                    "commit": {
+                        "message": "first line\n\nbody",
+                        "committer": {"date": "2024-01-02T03:04:05Z"},
+                    },
+                }
+            ],
+        )
+
+    with make_client(handler) as client:
+        branches = client.get_branches("o/r")
+        commits = client.get_commits("o/r", ref="main", per_page=5)
+
+    assert branches[0]["name"] == "main"
+    assert commits[0]["sha"] == "abc"
+    assert seen[0].url.path == "/repos/o/r/branches"
+    assert seen[1].url.path == "/repos/o/r/commits"
+    assert seen[1].url.params["sha"] == "main"
+    assert seen[1].url.params["per_page"] == "5"
+
+
+def test_get_raw_file_uses_raw_host_without_auth_and_caches(tmp_path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.host == "raw.githubusercontent.com"
+        assert "Authorization" not in request.headers
+        assert request.url.path == "/o/r/lineage-22.2/BoardConfig.mk"
+        return httpx.Response(200, text="TARGET_BOARD_PLATFORM := lahaina\n")
+
+    cache = JsonCache(tmp_path)
+    with make_client(handler, token="secret", cache=cache) as client:
+        first = client.get_raw_file("o/r", "lineage-22.2", "BoardConfig.mk")
+        second = client.get_raw_file("o/r", "lineage-22.2", "BoardConfig.mk")
+    assert first == "TARGET_BOARD_PLATFORM := lahaina\n"
+    assert second == first
+    assert calls == 1
+
+
+def test_get_raw_file_404_is_none_and_cached(tmp_path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(404, text="Not Found")
+
+    cache = JsonCache(tmp_path)
+    with make_client(handler, cache=cache) as client:
+        assert client.get_raw_file("o/r", "main", "missing.mk") is None
+        assert client.get_raw_file("o/r", "main", "missing.mk") is None
+    assert calls == 1
