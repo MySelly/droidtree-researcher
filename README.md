@@ -7,7 +7,7 @@ A Python CLI application that helps Android developers discover, evaluate, analy
 Under incremental development:
 
 - [x] Stage 1 — CLI foundation
-- [ ] Stage 2 — GitHub repository discovery
+- [x] Stage 2 — GitHub repository discovery
 - [ ] Stage 3 — Repository evaluation and scoring
 - [ ] Stage 4 — Android version detection
 - [ ] Stage 5 — Device tree / kernel / vendor analysis
