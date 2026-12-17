@@ -107,3 +107,26 @@ def test_search_github_error_exits_1(tmp_path, monkeypatch) -> None:
         _FakeGitHubClient.error = None
     assert result.exit_code == 1
     assert "GitHub error" in result.output
+
+
+def test_search_explain_shows_classification_and_factors(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "GitHubClient", _FakeGitHubClient)
+    _FakeGitHubClient.error = None
+    item = _api_item(1, "LineageOS/android_kernel_nothing_garnet")
+    item["owner"]["type"] = "Organization"
+    item["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _FakeGitHubClient.items = [item]
+    try:
+        result = runner.invoke(app, ["search", "garnet", "--explain"])
+    finally:
+        _FakeGitHubClient.items = []
+    assert result.exit_code == 0
+    assert "Official" in result.output
+    assert "Why:" in result.output
+    assert "Established organisation" in result.output

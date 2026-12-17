@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from droidtree.models.evaluation import Evaluation
+
 
 class RepoKind(str, Enum):
     """What role a repository plays in an Android device port."""
@@ -28,6 +30,17 @@ class RepoKind(str, Enum):
             RepoKind.OTHER: "Other",
         }[self]
 
+    @property
+    def order(self) -> int:
+        """Display order: device tree, kernel, vendor, ROM, other."""
+        return {
+            RepoKind.DEVICE_TREE: 0,
+            RepoKind.KERNEL: 1,
+            RepoKind.VENDOR: 2,
+            RepoKind.ROM: 3,
+            RepoKind.OTHER: 4,
+        }[self]
+
 
 class Repository(BaseModel):
     """The subset of GitHub repository metadata DroidTree actually uses."""
@@ -36,6 +49,7 @@ class Repository(BaseModel):
     full_name: str
     name: str
     owner: str
+    owner_type: str | None = None  # GitHub account type: "Organization" / "User"
     html_url: str
     description: str | None = None
     stars: int = 0
@@ -50,6 +64,7 @@ class Repository(BaseModel):
     language: str | None = None
     kind: RepoKind = RepoKind.OTHER
     rom_project: str | None = None
+    evaluation: Evaluation | None = None
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Repository":
@@ -60,6 +75,7 @@ class Repository(BaseModel):
             full_name=data["full_name"],
             name=data["name"],
             owner=owner.get("login", data["full_name"].split("/", 1)[0]),
+            owner_type=owner.get("type"),
             html_url=data["html_url"],
             description=data.get("description"),
             stars=data.get("stargazers_count", 0),

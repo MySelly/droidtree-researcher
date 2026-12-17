@@ -13,18 +13,10 @@ from collections import Counter
 from typing import Iterable
 
 from droidtree.core.github import GitHubAuthError, GitHubClient, GitHubError, GitHubRateLimitError
+from droidtree.core.organizations import ROM_OWNERS
 from droidtree.models.repository import DeviceInfo, DiscoveryResult, RepoKind, Repository
 
 CODENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-
-# Known ROM organisation accounts (lowercase login -> display name).
-# Extended by the ROM research stage; kept conservative here.
-ROM_OWNERS: dict[str, str] = {
-    "lineageos": "LineageOS",
-    "crdroidandroid": "crDroid",
-    "evolution-x": "Evolution X",
-    "pixelos-aosp": "PixelOS",
-}
 
 _DEVICE_TOPICS = {"device-tree", "android-device-tree"}
 _KERNEL_TOPICS = {"kernel", "android-kernel"}
@@ -161,7 +153,7 @@ def discover_device(
 
     repositories = sorted(
         found.values(),
-        key=lambda r: (_KIND_ORDER[r.kind], -r.stars, r.full_name.lower()),
+        key=lambda r: (r.kind.order, -r.stars, r.full_name.lower()),
     )
     device = infer_device_info(clean, repositories)
     return DiscoveryResult(
@@ -170,12 +162,3 @@ def discover_device(
         errors=errors,
         fatal_error=fatal_error,
     )
-
-
-_KIND_ORDER = {
-    RepoKind.DEVICE_TREE: 0,
-    RepoKind.KERNEL: 1,
-    RepoKind.VENDOR: 2,
-    RepoKind.ROM: 3,
-    RepoKind.OTHER: 4,
-}

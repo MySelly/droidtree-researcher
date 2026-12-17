@@ -8,7 +8,7 @@ Under incremental development:
 
 - [x] Stage 1 — CLI foundation
 - [x] Stage 2 — GitHub repository discovery
-- [ ] Stage 3 — Repository evaluation and scoring
+- [x] Stage 3 — Repository evaluation and scoring
 - [ ] Stage 4 — Android version detection
 - [ ] Stage 5 — Device tree / kernel / vendor analysis
 - [ ] Stage 6 — Dependency relationship detection
