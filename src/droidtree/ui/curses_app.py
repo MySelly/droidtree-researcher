@@ -9,6 +9,8 @@ from typing import Callable, TypeVar
 from droidtree.ui.menuconfig import (
     MenuConfigState,
     RenderedScreen,
+    WelcomeState,
+    handle_mouse,
     render_loading_screen,
     render_screen,
 )
@@ -52,6 +54,32 @@ def map_key(ch: int, *, text_input: bool = False) -> str | None:
     if 32 <= ch < 127:
         return f"CHAR:{chr(ch)}"
     return None
+
+
+def map_mouse(bstate: int, x: int, y: int) -> tuple[str, int, int] | None:
+    """Map a curses mouse state to ``(token, x, y)``."""
+    wheel_up = curse_const("BUTTON4_PRESSED") | curse_const("BUTTON4_CLICKED")
+    wheel_down = curse_const("BUTTON5_PRESSED") | curse_const("BUTTON5_CLICKED")
+    if bstate & wheel_up:
+        return ("WHEEL_UP", x, y)
+    if bstate & wheel_down:
+        return ("WHEEL_DOWN", x, y)
+    left = curse_const("BUTTON1_CLICKED") | curse_const("BUTTON1_PRESSED")
+    if bstate & left:
+        return ("CLICK", x, y)
+    return None
+
+
+def curse_const(name: str) -> int:
+    value = getattr(curses, name, 0)
+    return value if isinstance(value, int) else 0
+
+
+def _enable_mouse(stdscr) -> None:
+    try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    except (curses.error, AttributeError):
+        pass
 
 
 def _screen_size(stdscr) -> tuple[int, int]:
@@ -127,16 +155,16 @@ def run_loading_screen(codename: str, message: str, task: Callable[[], T]) -> T:
     return result.get("value")  # type: ignore[return-value]
 
 
-def run_curses_ui(state: MenuConfigState) -> None:
+def run_curses_ui(state: MenuConfigState | WelcomeState) -> None:
     """Run the interactive menuconfig loop until the user exits."""
 
-    def _dispatch(stdscr, token: str) -> None:
-        """Run a key action in a worker thread, showing a spinner if it blocks."""
+    def _dispatch(stdscr, action) -> None:
+        """Run a key/mouse action in a worker thread, showing a spinner if it blocks."""
         result: dict[str, object] = {}
 
         def runner() -> None:
             try:
-                state.handle_key(token)
+                action()
             except BaseException as exc:  # noqa: BLE001 - re-raised on main thread
                 result["error"] = exc
 
@@ -159,6 +187,7 @@ def run_curses_ui(state: MenuConfigState) -> None:
         except curses.error:
             pass
         stdscr.keypad(True)
+        _enable_mouse(stdscr)
         while not state.exit_requested:
             height, width = _screen_size(stdscr)
             rendered = render_screen(state, width=width, height=height)
@@ -166,10 +195,25 @@ def run_curses_ui(state: MenuConfigState) -> None:
             ch = stdscr.getch()
             if ch == curses.KEY_RESIZE:
                 continue
+            if ch == curses.KEY_MOUSE:
+                try:
+                    _, mouse_x, mouse_y, _, bstate = curses.getmouse()
+                except (curses.error, AttributeError):
+                    continue
+                mouse = map_mouse(bstate, mouse_x, mouse_y)
+                if mouse is not None:
+                    mouse_token, mouse_x, mouse_y = mouse
+                    _dispatch(
+                        stdscr,
+                        lambda t=mouse_token, mx=mouse_x, my=mouse_y, r=rendered: handle_mouse(
+                            state, r, t, mx, my
+                        ),
+                    )
+                continue
             dialog = getattr(state, "dialog", None)
             text_input = dialog is not None and getattr(dialog, "kind", "") == "input"
             token = map_key(ch, text_input=text_input)
             if token is not None:
-                _dispatch(stdscr, token)
+                _dispatch(stdscr, lambda t=token: state.handle_key(t))
 
     curses.wrapper(_main)

@@ -73,6 +73,10 @@ class Dialog:
 class RenderedScreen:
     lines: list[str]
     highlight: int | None = None
+    # Screen row -> index into state.entries() for clickable menu rows.
+    entry_rows: dict[int, int] = field(default_factory=dict)
+    # (screen row, start_col, end_col_exclusive, option_index) for dialog buttons.
+    option_spans: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
 ProjectGroups = tuple[tuple[str, str, tuple[DependencyKind, ...]], ...]
@@ -773,6 +777,10 @@ class MenuConfigState:
             "Keys: ↑/↓ or j/k move, Enter open/select, Space toggle, Esc/← back, "
             "?/h help, s save, q quit."
         )
+        lines.append(
+            "Mouse: click an entry to open/activate it, click dialog buttons, "
+            "and use the scroll wheel to move."
+        )
         self.dialog = Dialog("Help", lines, options=["OK"], kind="message")
 
     def _handle_dialog_key(self, key: str) -> None:
@@ -922,6 +930,9 @@ class WelcomeState:
                     "",
                     "Inside the config screen: Space toggles [x], Enter opens a submenu,",
                     "Esc goes back, ? shows help, s saves, q quits.",
+                    "",
+                    "Mouse: click an entry to open/activate it, click dialog buttons,",
+                    "and use the scroll wheel to move.",
                 ],
                 options=["OK"],
                 kind="message",
@@ -961,6 +972,12 @@ class WelcomeState:
         dialog = self.dialog
         if dialog is None:
             return
+        if key in ("LEFT", "UP"):
+            dialog.selected = (dialog.selected - 1) % len(dialog.options)
+            return
+        if key in ("RIGHT", "DOWN"):
+            dialog.selected = (dialog.selected + 1) % len(dialog.options)
+            return
         if dialog.kind == "input":
             if key == "ESC":
                 self.dialog = None
@@ -970,10 +987,13 @@ class WelcomeState:
                 self._refresh_input_dialog()
                 return
             if key == "ENTER":
+                if dialog.options[dialog.selected].lower() == "cancel":
+                    self.dialog = None
+                    return
                 try:
                     clean = normalize_codename(self._input_buffer)
                 except ValueError as exc:
-                    self.dialog.lines = [str(exc), f"> {self._input_buffer}_"]
+                    dialog.lines = [str(exc), f"> {self._input_buffer}_"]
                     return
                 self.dialog = None
                 self.chosen = (clean, None)
@@ -1002,7 +1022,9 @@ def _fit(text: str, width: int) -> str:
     return text[: width - 1] + "…"
 
 
-def _dialog_content(dialog: Dialog, width: int, rows: int) -> tuple[list[str], int | None]:
+def _dialog_content(
+    dialog: Dialog, width: int, rows: int
+) -> tuple[list[str], int | None, list[tuple[int, int, int, int]]]:
     max_text = max([len(line) for line in dialog.lines] + [len(dialog.title) + 4, 20])
     box_width = max(24, min(width - 4, max_text + 6))
     inner_width = box_width - 2
@@ -1010,10 +1032,16 @@ def _dialog_content(dialog: Dialog, width: int, rows: int) -> tuple[list[str], i
     for line in dialog.lines:
         wrapped = textwrap.wrap(line, width=max(4, inner_width - 2)) or [""]
         body.extend(wrapped)
-    option_parts = [
-        f"[ {option} ]" if i == dialog.selected else f"  {option}  "
-        for i, option in enumerate(dialog.options)
-    ]
+    option_parts: list[str] = []
+    option_offsets: list[tuple[int, int, int]] = []
+    cursor = 0
+    for i, option in enumerate(dialog.options):
+        if i:
+            cursor += 1  # join separator space
+        part = f"[ {option} ]" if i == dialog.selected else f"  {option}  "
+        option_offsets.append((cursor, cursor + len(part), i))
+        option_parts.append(part)
+        cursor += len(part)
     options_line = " ".join(option_parts)
     max_body = max(1, rows - 4)
     if len(body) > max_body:
@@ -1037,10 +1065,19 @@ def _dialog_content(dialog: Dialog, width: int, rows: int) -> tuple[list[str], i
     content = [""] * top_pad + [" " * left_pad + line for line in box]
     content += [""] * max(0, rows - len(content))
     content = content[:rows]
+    option_content_row = top_pad + option_box_index
+    center_left = max(0, (inner_width - len(options_line)) // 2)
+    spans: list[tuple[int, int, int, int]] = []
+    if option_content_row < rows:
+        screen_row = 2 + option_content_row
+        for start, end, index in option_offsets:
+            x_start = left_pad + 1 + center_left + start
+            x_end = left_pad + 1 + center_left + end
+            spans.append((screen_row, x_start, min(x_end, width), index))
     highlight = 2 + top_pad + option_box_index
     if highlight >= 2 + rows:
         highlight = None
-    return [_fit(line, width) for line in content], highlight
+    return [_fit(line, width) for line in content], highlight, spans
 
 
 def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height: int = 24) -> RenderedScreen:
@@ -1058,8 +1095,12 @@ def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height
     lines.append("─" * width)
 
     highlight: int | None = None
+    entry_rows: dict[int, int] = {}
+    option_spans: list[tuple[int, int, int, int]] = []
     if state.dialog is not None:
-        content, highlight = _dialog_content(state.dialog, width, content_rows)
+        content, highlight, option_spans = _dialog_content(
+            state.dialog, width, content_rows
+        )
         lines.extend(content)
     else:
         entries = state.entries()
@@ -1097,6 +1138,7 @@ def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height
                         if offset == len(visible) - 1 and start + available_rows < len(entries):
                             line += "  ▼"
                     entry_lines.append(_fit(line, width))
+                    entry_rows[2 + len(intro) + offset] = index
                     if index == selected:
                         highlight = 2 + len(intro) + offset
             content.extend(entry_lines)
@@ -1110,7 +1152,12 @@ def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height
         f"Config: {state.config_path}" if state.config_path else ""
     )
     lines.append(_fit(" " + status, width))
-    return RenderedScreen(lines=lines, highlight=highlight)
+    return RenderedScreen(
+        lines=lines,
+        highlight=highlight,
+        entry_rows=entry_rows,
+        option_spans=option_spans,
+    )
 
 
 def render_loading_screen(
@@ -1151,3 +1198,40 @@ def render_loading_screen(
     lines.append("")
     lines.append("")
     return RenderedScreen(lines=lines, highlight=None)
+
+
+# ----------------------------------------------------------------------- mouse
+
+
+def handle_mouse(
+    state: MenuConfigState | WelcomeState,
+    rendered: RenderedScreen,
+    token: str,
+    x: int,
+    y: int,
+) -> bool:
+    """Handle a mouse event against the last rendered screen.
+
+    ``token`` is ``"CLICK"``, ``"WHEEL_UP"`` or ``"WHEEL_DOWN"``. A click on a
+    menu row selects and activates that entry; a click on a dialog button
+    selects and confirms that button. Returns True when the event was handled.
+    """
+    if token in ("WHEEL_UP", "WHEEL_DOWN"):
+        state.handle_key("UP" if token == "WHEEL_UP" else "DOWN")
+        return True
+    if token != "CLICK":
+        return False
+    dialog = getattr(state, "dialog", None)
+    if dialog is not None:
+        for row, start, end, option_index in rendered.option_spans:
+            if row == y and start <= x < end:
+                dialog.selected = option_index
+                state.handle_key("ENTER")
+                return True
+        return False
+    entry_index = rendered.entry_rows.get(y)
+    if entry_index is None:
+        return False
+    state.view_stack[-1].index = entry_index
+    state.handle_key("ENTER")
+    return True

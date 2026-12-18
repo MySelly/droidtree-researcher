@@ -850,3 +850,151 @@ def test_run_loading_screen_reraises_task_error() -> None:
 
     with pytest.raises(RuntimeError, match="failed"):
         run_loading_screen("garnet", "Loading…", boom)
+
+
+# ------------------------------------------------------------------- mouse
+
+
+def test_rendered_screen_exposes_clickable_entry_rows() -> None:
+    state, _saved, _manifests = make_state()
+    screen = render_screen(state, width=100, height=24)
+    entries = state.entries()
+    assert set(screen.entry_rows.values()) == set(range(len(entries)))
+    for row, index in screen.entry_rows.items():
+        assert row < len(screen.lines)
+        assert screen.lines[row].startswith(" > " if index == state.current_index() else "   ")
+    first_row = next(row for row, index in screen.entry_rows.items() if index == 0)
+    assert "Device tree:" in screen.lines[first_row]
+
+
+def test_mouse_click_activates_entry_and_opens_submenu() -> None:
+    from droidtree.ui.menuconfig import handle_mouse
+
+    state, _saved, _manifests = make_state()
+    screen = render_screen(state, width=100, height=24)
+    dt_row = next(row for row, index in screen.entry_rows.items() if index == 0)
+
+    assert handle_mouse(state, screen, "CLICK", 10, 0) is False  # title row
+    assert state.view_stack[-1].name is ViewName.ROOT
+    assert handle_mouse(state, screen, "CLICK", 10, dt_row) is True
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE
+
+
+def test_mouse_wheel_moves_selection() -> None:
+    from droidtree.ui.menuconfig import handle_mouse
+
+    state, _saved, _manifests = make_state()
+    screen = render_screen(state, width=100, height=24)
+    assert state.current_index() == 0
+    assert handle_mouse(state, screen, "WHEEL_DOWN", 0, 0) is True
+    assert state.current_index() == 1
+    assert handle_mouse(state, screen, "WHEEL_DOWN", 0, 0) is True
+    assert state.current_index() == 2
+    assert handle_mouse(state, screen, "WHEEL_UP", 0, 0) is True
+    assert state.current_index() == 1
+    assert handle_mouse(state, screen, "MIDDLE", 0, 0) is False
+
+
+def test_mouse_click_on_dialog_buttons() -> None:
+    from droidtree.ui.menuconfig import handle_mouse
+
+    state, saved, _manifests = make_state()
+    root = render_screen(state, width=100, height=24)
+    save_row = next(
+        row for row, index in root.entry_rows.items() if state.entries()[index].key == "save"
+    )
+    assert handle_mouse(state, root, "CLICK", 5, save_row) is True
+    assert state.dialog is not None and state.dialog.title == "Configuration saved"
+    assert len(saved) == 1
+
+    dialog_screen = render_screen(state, width=100, height=24)
+    assert dialog_screen.option_spans
+    row, start, end, option_index = dialog_screen.option_spans[0]
+    assert option_index == 0
+    assert handle_mouse(state, dialog_screen, "CLICK", start - 1, row) is False
+    assert handle_mouse(state, dialog_screen, "CLICK", start, row) is True
+    assert state.dialog is None
+
+    # Exit-save dialog: click "No" (option index 1) to exit without saving.
+    state.device_tree_branch = "lineage-23.0"
+    assert state.dirty
+    root = render_screen(state, width=100, height=24)
+    exit_row = next(
+        row for row, index in root.entry_rows.items() if state.entries()[index].key == "exit"
+    )
+    assert handle_mouse(state, root, "CLICK", 5, exit_row) is True
+    exit_screen = render_screen(state, width=100, height=24)
+    no_span = next(span for span in exit_screen.option_spans if span[3] == 1)
+    assert handle_mouse(state, exit_screen, "CLICK", no_span[1], no_span[0]) is True
+    assert state.exit_requested is True
+    assert len(saved) == 1  # "No" did not save again
+
+
+def test_mouse_wheel_moves_dialog_option_selection() -> None:
+    from droidtree.ui.menuconfig import handle_mouse
+
+    state, _saved, _manifests = make_state()
+    state.device_tree_branch = "lineage-23.0"  # dirty -> exit dialog has 3 options
+    state.handle_key("QUIT")
+    assert state.dialog is not None and state.dialog.options == ["Yes", "No", "Cancel"]
+    screen = render_screen(state, width=100, height=24)
+    assert handle_mouse(state, screen, "WHEEL_DOWN", 0, 0) is True
+    assert state.dialog.selected == 1
+    assert handle_mouse(state, screen, "WHEEL_UP", 0, 0) is True
+    assert state.dialog.selected == 0
+
+
+def test_mouse_click_on_welcome_screen_and_input_dialog() -> None:
+    from droidtree.ui.menuconfig import WelcomeState, handle_mouse
+
+    welcome = WelcomeState()
+    screen = render_screen(welcome, width=100, height=24)
+    new_row = next(
+        row for row, index in screen.entry_rows.items() if welcome.entries()[index].key == "new"
+    )
+    assert handle_mouse(welcome, screen, "CLICK", 5, new_row) is True
+    assert welcome.dialog is not None and welcome.dialog.kind == "input"
+
+    input_screen = render_screen(welcome, width=100, height=24)
+    cancel_span = next(span for span in input_screen.option_spans if span[3] == 1)
+    assert handle_mouse(welcome, input_screen, "CLICK", cancel_span[1], cancel_span[0]) is True
+    assert welcome.dialog is None
+    assert not welcome.exit_requested
+
+    # Open again, type, and click OK.
+    screen = render_screen(welcome, width=100, height=24)
+    handle_mouse(welcome, screen, "CLICK", 5, new_row)
+    for char in "garnet":
+        welcome.handle_key(f"CHAR:{char}")
+    input_screen = render_screen(welcome, width=100, height=24)
+    ok_span = next(span for span in input_screen.option_spans if span[3] == 0)
+    assert handle_mouse(welcome, input_screen, "CLICK", ok_span[1], ok_span[0]) is True
+    assert welcome.exit_requested is True
+    assert welcome.chosen == ("garnet", None)
+
+
+def test_welcome_input_dialog_keyboard_can_select_cancel() -> None:
+    from droidtree.ui.menuconfig import WelcomeState
+
+    welcome = WelcomeState()
+    enter_entry(welcome, "new")
+    assert welcome.dialog is not None and welcome.dialog.selected == 0
+    welcome.handle_key("RIGHT")
+    assert welcome.dialog.selected == 1
+    welcome.handle_key("ENTER")
+    assert welcome.dialog is None
+    assert welcome.chosen is None
+    assert not welcome.exit_requested
+
+
+def test_map_mouse_tokens() -> None:
+    import curses
+
+    from droidtree.ui.curses_app import map_mouse
+
+    assert map_mouse(curses.BUTTON1_CLICKED, 4, 5) == ("CLICK", 4, 5)
+    assert map_mouse(curses.BUTTON4_PRESSED, 1, 2) == ("WHEEL_UP", 1, 2)
+    button5 = getattr(curses, "BUTTON5_PRESSED", 0)
+    if button5:
+        assert map_mouse(button5, 3, 4) == ("WHEEL_DOWN", 3, 4)
+    assert map_mouse(0, 0, 0) is None
