@@ -59,6 +59,15 @@ def _run_menuconfig_ui(state) -> None:
     run_curses_ui(state)
 
 
+def _run_loading_screen(codename: str, message: str, task):
+    """Run setup work behind a curses loading screen when interactive."""
+    if not _is_interactive():
+        return task()
+    from droidtree.ui.curses_app import run_loading_screen
+
+    return run_loading_screen(codename, message, task)
+
+
 def _discover_saved_configs(
     settings: Settings, extra_config: Path | None = None
 ) -> list[SavedConfig]:
@@ -114,79 +123,89 @@ def _run_config_session(
         with GitHubClient(
             token=settings.github_token, cache=cache, refresh=refresh
         ) as client:
-            discovery = discover_device(clean, client, per_page=limit)
-            if discovery.fatal_error and not discovery.repositories:
-                err_console.print(f"[red]GitHub error:[/red] {escape(discovery.fatal_error)}")
-                raise typer.Exit(1)
-            evaluated = evaluate_discovery(discovery)
-            plan = build_manifest_plan(
-                clean, client, evaluated, device_tree=chosen_dt, verify_branches=False
-            )
-            analysis = analyze_repository(
-                plan.device_tree, client, branch=plan.device_tree_branch or None
-            )
-            dependency_report = detect_dependencies(
-                plan.device_tree,
-                client,
-                branch=plan.device_tree_branch or None,
-                analysis=analysis,
-                discovered=evaluated.repositories,
-                codename=plan.codename or clean,
-            )
-            base_config = config_from_plan(plan)
-            config = existing if existing is not None else base_config
 
-            def branch_loader(repo_name: str):
-                listing = list_branches(repo_name, client, limit=30)
-                return make_branch_choices(listing.branches)
-
-            def save_callback(cfg) -> str:
-                save_device_config(cfg, cfg_path)
-                enabled = sum(1 for project in cfg.projects if project.enabled)
-                return (
-                    f"Configuration saved to {cfg_path}\n"
-                    f"Device tree: {cfg.device_tree} @ {cfg.device_tree_branch or 'unknown'}\n"
-                    f"Projects: {len(cfg.projects)} ({enabled} enabled)"
-                )
-
-            def manifest_callback(cfg) -> str:
-                plan2 = apply_config_to_plan(cfg, client, evaluated, verify_branches=False)
-                if plan2.conflicts:
-                    lines = ["Manifest not generated due to conflicts:"]
-                    lines.extend(f"- {conflict}" for conflict in plan2.conflicts)
-                    return "\n".join(lines)
-                target = settings.manifests_dir / f"{clean}_local_manifest.xml"
-                result = save_manifest(plan2, target, force=False)
-                if result.status is ManifestWriteStatus.UNCHANGED:
-                    return f"Local manifest unchanged: {result.path}"
-                if result.status is ManifestWriteStatus.REFUSED:
-                    return (
-                        f"Existing manifest differs and was preserved: {result.path}\n"
-                        f"Run 'droidtree manifest {clean} --config {cfg_path} --force' "
-                        "to overwrite."
+            def build_state() -> MenuConfigState:
+                discovery = discover_device(clean, client, per_page=limit)
+                if discovery.fatal_error and not discovery.repositories:
+                    err_console.print(
+                        f"[red]GitHub error:[/red] {escape(discovery.fatal_error)}"
                     )
-                return (
-                    f"Local manifest written: {result.path}\n"
-                    f"Projects: {len(plan2.projects)}"
+                    raise typer.Exit(1)
+                evaluated = evaluate_discovery(discovery)
+                plan = build_manifest_plan(
+                    clean, client, evaluated, device_tree=chosen_dt, verify_branches=False
+                )
+                analysis = analyze_repository(
+                    plan.device_tree, client, branch=plan.device_tree_branch or None
+                )
+                dependency_report = detect_dependencies(
+                    plan.device_tree,
+                    client,
+                    branch=plan.device_tree_branch or None,
+                    analysis=analysis,
+                    discovered=evaluated.repositories,
+                    codename=plan.codename or clean,
+                )
+                base_config = config_from_plan(plan)
+                config = existing if existing is not None else base_config
+
+                def branch_loader(repo_name: str):
+                    listing = list_branches(repo_name, client, limit=30)
+                    return make_branch_choices(listing.branches)
+
+                def save_callback(cfg) -> str:
+                    save_device_config(cfg, cfg_path)
+                    enabled = sum(1 for project in cfg.projects if project.enabled)
+                    return (
+                        f"Configuration saved to {cfg_path}\n"
+                        f"Device tree: {cfg.device_tree} @ {cfg.device_tree_branch or 'unknown'}\n"
+                        f"Projects: {len(cfg.projects)} ({enabled} enabled)"
+                    )
+
+                def manifest_callback(cfg) -> str:
+                    plan2 = apply_config_to_plan(cfg, client, evaluated, verify_branches=False)
+                    if plan2.conflicts:
+                        lines = ["Manifest not generated due to conflicts:"]
+                        lines.extend(f"- {conflict}" for conflict in plan2.conflicts)
+                        return "\n".join(lines)
+                    target = settings.manifests_dir / f"{clean}_local_manifest.xml"
+                    result = save_manifest(plan2, target, force=False)
+                    if result.status is ManifestWriteStatus.UNCHANGED:
+                        return f"Local manifest unchanged: {result.path}"
+                    if result.status is ManifestWriteStatus.REFUSED:
+                        return (
+                            f"Existing manifest differs and was preserved: {result.path}\n"
+                            f"Run 'droidtree manifest {clean} --config {cfg_path} --force' "
+                            "to overwrite."
+                        )
+                    return (
+                        f"Local manifest written: {result.path}\n"
+                        f"Projects: {len(plan2.projects)}"
+                    )
+
+                return MenuConfigState(
+                    codename=clean,
+                    device_label=(
+                        f"{discovery.device.manufacturer or 'unknown manufacturer'} {clean}"
+                    ),
+                    config=config,
+                    config_path=str(cfg_path),
+                    device_tree_candidates=build_device_tree_candidates(
+                        evaluated.repositories, config.device_tree, config.device_tree_branch
+                    ),
+                    project_candidates=build_project_candidates(
+                        plan, dependency_report, evaluated.repositories, plan.codename or clean
+                    ),
+                    dependency_rows=format_dependency_rows(dependency_report),
+                    branch_loader=branch_loader,
+                    save_callback=save_callback,
+                    manifest_callback=manifest_callback,
                 )
 
-            state = MenuConfigState(
-                codename=clean,
-                device_label=(
-                    f"{discovery.device.manufacturer or 'unknown manufacturer'} {clean}"
-                ),
-                config=config,
-                config_path=str(cfg_path),
-                device_tree_candidates=build_device_tree_candidates(
-                    evaluated.repositories, config.device_tree, config.device_tree_branch
-                ),
-                project_candidates=build_project_candidates(
-                    plan, dependency_report, evaluated.repositories, plan.codename or clean
-                ),
-                dependency_rows=format_dependency_rows(dependency_report),
-                branch_loader=branch_loader,
-                save_callback=save_callback,
-                manifest_callback=manifest_callback,
+            state = _run_loading_screen(
+                clean,
+                "Searching GitHub for device tree and dependencies…",
+                build_state,
             )
             _run_menuconfig_ui(state)
     except ValueError as exc:

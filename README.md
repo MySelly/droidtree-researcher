@@ -173,6 +173,8 @@ A repository in an official ROM GitHub organisation is reported as an **indicato
 
 `droidtree menuconfig <codename>` skips the start screen and loads/generates that device's configuration directly. Both forms require an interactive TTY.
 
+While GitHub is searched (after choosing a codename) or branches/manifests are being fetched, the TUI stays active and shows a **Loading** screen with a spinner and the current operation instead of blanking the terminal or freezing silently. Quick actions render instantly; slow ones display the spinner until they finish.
+
 ```
  .config - DroidTree Configuration (garnet) *  —  Main Menu
 ────────────────────────────────────────────────────────────────
@@ -270,7 +272,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (321 tests, no network needed)
+tests/                           # pytest suite (326 tests, no network needed)
 ```
 
 ## Development

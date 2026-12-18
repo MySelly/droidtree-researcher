@@ -761,3 +761,92 @@ def test_device_tree_branch_loader_error_shows_dialog() -> None:
     assert state.view_stack[-1].name is ViewName.DEVICE_TREE
     assert state.dialog is not None and state.dialog.title == "Branch lookup failed"
     assert state.device_tree_branch == "lineage-24.0"
+
+
+def test_render_loading_screen_shows_spinner_and_message() -> None:
+    from droidtree.ui.menuconfig import render_loading_screen
+
+    screen = render_loading_screen(
+        "garnet", "Loading branches for LineageOS/android_kernel_xiaomi_sm7435…", 0, 80, 24
+    )
+    text = "\n".join(screen.lines)
+    assert len(screen.lines) == 24
+    assert all(len(line) <= 80 for line in screen.lines)
+    assert "DroidTree Configuration (garnet)  —  Loading" in screen.lines[0]
+    assert "| Loading branches for" in text
+    assert "Loading, please wait…" in text
+    assert screen.highlight is None
+
+    frame_one = render_loading_screen("garnet", "Working…", 1, 80, 24)
+    assert "/ Working…" in "\n".join(frame_one.lines)
+
+
+def test_loading_message_set_during_slow_callbacks() -> None:
+    holder: dict[str, object] = {}
+    seen: list[tuple[str, str | None]] = []
+
+    def branch_loader(repo_name: str):
+        seen.append(("branch", holder["state"].loading_message))
+        return [BranchChoice(name="lineage-24.0", label="")]
+
+    def save_cb(config):
+        seen.append(("save", holder["state"].loading_message))
+        return "Saved."
+
+    def manifest_cb(config):
+        seen.append(("manifest", holder["state"].loading_message))
+        return "Manifest written."
+
+    state, _saved, _manifests = make_state(
+        branch_loader=branch_loader,
+        save_callback=save_cb,
+        manifest_callback=manifest_cb,
+    )
+    holder["state"] = state
+
+    state.handle_key("ENTER")  # Device tree view
+    enter_entry(state, "device_tree_branch")
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    assert ("branch", "Loading branches for LineageOS/android_device_xiaomi_garnet…") in seen
+    assert state.loading_message is None
+    state.handle_key("ESC")  # back to device tree view
+    state.handle_key("ESC")  # back to root
+
+    enter_entry(state, "save")
+    assert ("save", "Saving configuration…") in seen
+    assert state.loading_message is None
+    if state.dialog is not None:
+        state.handle_key("ENTER")
+
+    enter_entry(state, "generate")
+    assert ("manifest", "Generating local manifest…") in seen
+    assert state.loading_message is None
+
+
+def test_loading_message_cleared_after_loader_failure() -> None:
+    def failing_loader(repo_name):
+        raise RuntimeError("boom")
+
+    state, _saved, _manifests = make_state(branch_loader=failing_loader)
+    state.handle_key("ENTER")
+    enter_entry(state, "device_tree_branch")
+    assert state.loading_message is None
+    assert state.dialog is not None and state.dialog.title == "Branch lookup failed"
+
+
+def test_run_loading_screen_runs_task_when_worker_finishes_fast() -> None:
+    from droidtree.ui.curses_app import run_loading_screen
+
+    # With an instant task the worker finishes before curses is entered, so
+    # the result is returned directly (no terminal required in unit tests).
+    assert run_loading_screen("garnet", "Loading…", lambda: 42) == 42
+
+
+def test_run_loading_screen_reraises_task_error() -> None:
+    from droidtree.ui.curses_app import run_loading_screen
+
+    def boom():
+        raise RuntimeError("failed")
+
+    with pytest.raises(RuntimeError, match="failed"):
+        run_loading_screen("garnet", "Loading…", boom)

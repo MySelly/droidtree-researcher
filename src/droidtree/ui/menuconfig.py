@@ -89,6 +89,8 @@ GROUPS: ProjectGroups = (
 
 LEGEND = " ↑↓/jk Move   Enter Open/Select   Space Toggle   Esc/← Back   ? Help   s Save   q Quit"
 
+SPINNER_FRAMES = ("|", "/", "-", "\\")
+
 
 class MenuConfigState:
     """State machine for the menuconfig interface."""
@@ -114,6 +116,7 @@ class MenuConfigState:
         self.device_tree = config.device_tree
         self.device_tree_branch = config.device_tree_branch
         self.device_tree_branches: list[BranchChoice] | None = None
+        self.loading_message: str | None = None
         self.project_candidates = {
             key.lower(): list(value) for key, value in (project_candidates or {}).items()
         }
@@ -670,6 +673,7 @@ class MenuConfigState:
     def _fetch_branch_choices(
         self, repo_name: str, current_branch: str | None
     ) -> list[BranchChoice] | None:
+        self.loading_message = f"Loading branches for {repo_name}…"
         try:
             choices = list(self.branch_loader(repo_name))
         except Exception as exc:  # noqa: BLE001 - shown to the user in a dialog
@@ -677,6 +681,8 @@ class MenuConfigState:
                 "Branch lookup failed", [str(exc)], options=["OK"], kind="message"
             )
             return None
+        finally:
+            self.loading_message = None
         if not choices:
             self.dialog = Dialog(
                 "Branches",
@@ -711,6 +717,7 @@ class MenuConfigState:
 
     def _save_config(self, *, show_dialog: bool) -> bool:
         config = self.to_config()
+        self.loading_message = "Saving configuration…"
         try:
             message = self.save_callback(config)
         except Exception as exc:  # noqa: BLE001 - shown in a dialog
@@ -718,6 +725,8 @@ class MenuConfigState:
                 "Save failed", [str(exc)], options=["OK"], kind="message"
             )
             return False
+        finally:
+            self.loading_message = None
         self._saved_config = config
         lines = message.splitlines() or ["Configuration saved."]
         self.status_message = lines[0]
@@ -730,6 +739,7 @@ class MenuConfigState:
     def _generate_manifest(self) -> None:
         if not self._save_config(show_dialog=False):
             return
+        self.loading_message = "Generating local manifest…"
         try:
             message = self.manifest_callback(self.to_config())
         except Exception as exc:  # noqa: BLE001 - shown in a dialog
@@ -737,6 +747,8 @@ class MenuConfigState:
                 "Manifest generation failed", [str(exc)], options=["OK"], kind="message"
             )
             return
+        finally:
+            self.loading_message = None
         lines = message.splitlines() or ["Done."]
         self.status_message = lines[0]
         self.dialog = Dialog("Local manifest", lines, options=["OK"], kind="message")
@@ -1099,3 +1111,43 @@ def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height
     )
     lines.append(_fit(" " + status, width))
     return RenderedScreen(lines=lines, highlight=highlight)
+
+
+def render_loading_screen(
+    codename: str,
+    message: str,
+    frame: int = 0,
+    width: int = 80,
+    height: int = 24,
+) -> RenderedScreen:
+    """Render a full-screen loading box with an animated spinner."""
+    width = max(40, width)
+    height = max(10, height)
+    content_rows = height - 6
+    spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+    lines: list[str] = [
+        _fit(f" .config - DroidTree Configuration ({codename})  —  Loading", width),
+        "─" * width,
+    ]
+    max_text = max(len(message) + 6, 28)
+    box_width = max(24, min(width - 4, max_text))
+    inner_width = box_width - 2
+    body = textwrap.wrap(f"{spinner} {message}", width=max(4, inner_width - 4)) or [""]
+    max_body = max(1, content_rows - 4)
+    if len(body) > max_body:
+        body = body[:max_body]
+    box = ["┌" + "─" * inner_width + "┐"]
+    for body_line in body:
+        box.append("│" + body_line.center(inner_width)[:inner_width] + "│")
+    box.append("└" + "─" * inner_width + "┘")
+    left_pad = max(0, (width - box_width) // 2)
+    top_pad = max(0, (content_rows - len(box)) // 2)
+    content = [""] * top_pad
+    content.extend(" " * left_pad + line for line in box)
+    content += [""] * max(0, content_rows - len(content))
+    lines.extend(_fit(line, width) for line in content[:content_rows])
+    lines.append("─" * width)
+    lines.append(_fit(" Loading, please wait…", width))
+    lines.append("")
+    lines.append("")
+    return RenderedScreen(lines=lines, highlight=None)

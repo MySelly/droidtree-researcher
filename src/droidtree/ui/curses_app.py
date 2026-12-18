@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 import curses
+import threading
+from typing import Callable, TypeVar
 
-from droidtree.ui.menuconfig import MenuConfigState, render_screen
+from droidtree.ui.menuconfig import (
+    MenuConfigState,
+    RenderedScreen,
+    render_loading_screen,
+    render_screen,
+)
+
+T = TypeVar("T")
 
 
 def map_key(ch: int, *, text_input: bool = False) -> str | None:
@@ -45,8 +54,104 @@ def map_key(ch: int, *, text_input: bool = False) -> str | None:
     return None
 
 
+def _screen_size(stdscr) -> tuple[int, int]:
+    try:
+        return stdscr.getmaxyx()
+    except curses.error:
+        return 24, 80
+
+
+def _draw(stdscr, rendered: RenderedScreen, height: int, width: int) -> None:
+    stdscr.erase()
+    for row, line in enumerate(rendered.lines[:height]):
+        attr = curses.A_REVERSE if rendered.highlight == row else curses.A_NORMAL
+        if row == 0:
+            attr |= curses.A_BOLD
+        try:
+            stdscr.addstr(row, 0, line[: max(0, width - 1)], attr)
+        except curses.error:
+            pass
+    stdscr.refresh()
+
+
+def _draw_loading(
+    stdscr, codename: str, message: str, frame: int
+) -> None:
+    height, width = _screen_size(stdscr)
+    rendered = render_loading_screen(
+        codename, message, frame=frame, width=width, height=height
+    )
+    _draw(stdscr, rendered, height, width)
+
+
+def run_loading_screen(codename: str, message: str, task: Callable[[], T]) -> T:
+    """Run ``task`` in a worker thread while showing an animated loading screen.
+
+    Curses stays active so the terminal does not blank out between the start
+    screen and the configuration screen (or while GitHub data is fetched).
+    """
+
+    result: dict[str, object] = {}
+
+    def runner() -> None:
+        try:
+            result["value"] = task()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the main thread
+            result["error"] = exc
+
+    worker = threading.Thread(target=runner, daemon=True)
+    worker.start()
+
+    def _main(stdscr) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.timeout(100)
+        frame = 0
+        while True:
+            alive = worker.is_alive()
+            if alive:
+                _draw_loading(stdscr, codename, message, frame)
+                frame += 1
+            height, width = _screen_size(stdscr)
+            if not alive:
+                break
+            stdscr.getch()  # drains input/resize during a 100ms wait
+
+    if worker.is_alive():
+        curses.wrapper(_main)
+    worker.join()
+    if "error" in result:
+        raise result["error"]  # type: ignore[misc]
+    return result.get("value")  # type: ignore[return-value]
+
+
 def run_curses_ui(state: MenuConfigState) -> None:
     """Run the interactive menuconfig loop until the user exits."""
+
+    def _dispatch(stdscr, token: str) -> None:
+        """Run a key action in a worker thread, showing a spinner if it blocks."""
+        result: dict[str, object] = {}
+
+        def runner() -> None:
+            try:
+                state.handle_key(token)
+            except BaseException as exc:  # noqa: BLE001 - re-raised on main thread
+                result["error"] = exc
+
+        worker = threading.Thread(target=runner, daemon=True)
+        worker.start()
+        frame = 0
+        while worker.is_alive():
+            worker.join(timeout=0.08)
+            if not worker.is_alive():
+                break
+            message = getattr(state, "loading_message", None) or "Working…"
+            _draw_loading(stdscr, state.codename, message, frame)
+            frame += 1
+        if "error" in result:
+            raise result["error"]  # type: ignore[misc]
 
     def _main(stdscr) -> None:
         try:
@@ -55,21 +160,9 @@ def run_curses_ui(state: MenuConfigState) -> None:
             pass
         stdscr.keypad(True)
         while not state.exit_requested:
-            try:
-                height, width = stdscr.getmaxyx()
-            except curses.error:
-                height, width = 24, 80
+            height, width = _screen_size(stdscr)
             rendered = render_screen(state, width=width, height=height)
-            stdscr.erase()
-            for row, line in enumerate(rendered.lines[:height]):
-                attr = curses.A_REVERSE if rendered.highlight == row else curses.A_NORMAL
-                if row == 0:
-                    attr |= curses.A_BOLD
-                try:
-                    stdscr.addstr(row, 0, line[: max(0, width - 1)], attr)
-                except curses.error:
-                    pass
-            stdscr.refresh()
+            _draw(stdscr, rendered, height, width)
             ch = stdscr.getch()
             if ch == curses.KEY_RESIZE:
                 continue
@@ -77,6 +170,6 @@ def run_curses_ui(state: MenuConfigState) -> None:
             text_input = dialog is not None and getattr(dialog, "kind", "") == "input"
             token = map_key(ch, text_input=text_input)
             if token is not None:
-                state.handle_key(token)
+                _dispatch(stdscr, token)
 
     curses.wrapper(_main)
