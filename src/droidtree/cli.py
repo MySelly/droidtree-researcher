@@ -31,6 +31,10 @@ from droidtree.analyzers.rom_research import research_roms
 from droidtree.analyzers.version_detection import detect_android_version
 from droidtree.core.cache import JsonCache
 from droidtree.core.config import Settings
+from droidtree.core.device_config import (
+    load_device_config,
+    merge_config_with_overrides,
+)
 from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
@@ -65,9 +69,11 @@ app = typer.Typer(
 console = Console()
 err_console = Console(stderr=True)
 
+from droidtree.commands.menuconfig import register as _register_menuconfig  # noqa: E402
 from droidtree.commands.reporting import register as _register_reporting  # noqa: E402
 
 _register_reporting(app)
+_register_menuconfig(app)
 
 
 def _version_callback(value: bool) -> None:
@@ -440,6 +446,12 @@ def manifest_cmd(
         "-x",
         help="Exclude a destination path from the manifest (repeatable).",
     ),
+    config_file: Path | None = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Load repository/branch selections from a menuconfig configuration file.",
+    ),
     output: Path | None = typer.Option(
         None,
         "--output",
@@ -475,6 +487,17 @@ def manifest_cmd(
     try:
         overrides = parse_branch_overrides(list(branch_opts))
         project_overrides = parse_project_overrides(list(project_opts))
+        loaded_config = load_device_config(config_file) if config_file else None
+        device_tree, overrides, project_overrides, exclude_list = (
+            merge_config_with_overrides(
+                loaded_config,
+                clean,
+                device_tree=device_tree,
+                branch_overrides=overrides,
+                project_overrides=project_overrides,
+                exclude_paths=list(exclude_opts),
+            )
+        )
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(2) from None
@@ -499,7 +522,7 @@ def manifest_cmd(
                 branch_overrides=overrides,
                 selections=selections,
                 project_overrides=project_overrides,
-                exclude_paths=list(exclude_opts),
+                exclude_paths=exclude_list,
                 verify_branches=verify_branches,
             )
     except ValueError as exc:
@@ -615,6 +638,12 @@ def sync_cmd(
         "-x",
         help="Exclude a destination path from the manifest (repeatable).",
     ),
+    config_file: Path | None = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Load repository/branch selections from a menuconfig configuration file.",
+    ),
     yes: bool = typer.Option(
         False,
         "--yes",
@@ -647,6 +676,17 @@ def sync_cmd(
     try:
         overrides = parse_branch_overrides(list(branch_opts))
         project_overrides = parse_project_overrides(list(project_opts))
+        loaded_config = load_device_config(config_file) if config_file else None
+        device_tree, overrides, project_overrides, exclude_list = (
+            merge_config_with_overrides(
+                loaded_config,
+                clean,
+                device_tree=device_tree,
+                branch_overrides=overrides,
+                project_overrides=project_overrides,
+                exclude_paths=list(exclude_opts),
+            )
+        )
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(2) from None
@@ -685,7 +725,7 @@ def sync_cmd(
                 branch_overrides=overrides,
                 selections=selections,
                 project_overrides=project_overrides,
-                exclude_paths=list(exclude_opts),
+                exclude_paths=exclude_list,
                 verify_branches=verify_branches,
             )
     except ValueError as exc:

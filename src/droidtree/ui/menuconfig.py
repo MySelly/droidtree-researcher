@@ -1,0 +1,814 @@
+"""Pure menuconfig-style state machine and text renderer.
+
+The interactive logic is kept independent from curses so navigation, toggles,
+branch/repository selection, saving and dialogs can be unit tested as plain
+Python using key tokens (``UP``, ``DOWN``, ``ENTER``, ``SPACE``, ``ESC`` …).
+"""
+
+from __future__ import annotations
+
+import textwrap
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable
+
+from droidtree.models.dependency import DependencyKind
+from droidtree.models.menuconfig import (
+    BranchChoice,
+    ConfigProject,
+    DeviceConfig,
+    RepositoryCandidate,
+)
+
+
+class ViewName(str, Enum):
+    ROOT = "root"
+    DEVICE_TREE = "device_tree"
+    PROJECT_LIST = "project_list"
+    PROJECT_DETAIL = "project_detail"
+    BRANCH_LIST = "branch_list"
+    REPO_LIST = "repo_list"
+    DEPENDENCIES = "dependencies"
+
+
+@dataclass
+class ViewState:
+    name: ViewName
+    context: str | None = None
+    index: int = 0
+
+
+@dataclass
+class Entry:
+    key: str
+    label: str
+    help: str = ""
+    selectable: bool = True
+
+
+@dataclass
+class EditableProject:
+    path: str
+    repository: str
+    branch: str
+    kind: DependencyKind
+    enabled: bool = True
+    branch_source: str = "default"
+    candidates: list[RepositoryCandidate] = field(default_factory=list)
+    branches: list[BranchChoice] | None = None
+
+
+@dataclass
+class Dialog:
+    title: str
+    lines: list[str]
+    options: list[str] = field(default_factory=lambda: ["OK"])
+    selected: int = 0
+    kind: str = "message"  # "message" | "exit_save"
+
+
+@dataclass
+class RenderedScreen:
+    lines: list[str]
+    highlight: int | None = None
+
+
+ProjectGroups = tuple[tuple[str, str, tuple[DependencyKind, ...]], ...]
+GROUPS: ProjectGroups = (
+    ("kernel", "Kernel dependencies", (DependencyKind.KERNEL,)),
+    ("vendor", "Vendor dependencies", (DependencyKind.VENDOR,)),
+    ("hardware", "Hardware dependencies", (DependencyKind.HARDWARE,)),
+    (
+        "other",
+        "Other dependencies",
+        (DependencyKind.DEVICE, DependencyKind.UNKNOWN, DependencyKind.PLATFORM),
+    ),
+)
+
+LEGEND = " ↑↓/jk Move   Enter Open/Select   Space Toggle   Esc/← Back   ? Help   s Save   q Quit"
+
+
+class MenuConfigState:
+    """State machine for the menuconfig interface."""
+
+    def __init__(
+        self,
+        *,
+        codename: str,
+        config: DeviceConfig,
+        device_label: str = "",
+        config_path: str = "",
+        device_tree_candidates: list[RepositoryCandidate] | None = None,
+        project_candidates: dict[str, list[RepositoryCandidate]] | None = None,
+        dependency_rows: list[str] | None = None,
+        branch_loader: Callable[[str], list[BranchChoice]] | None = None,
+        save_callback: Callable[[DeviceConfig], str] | None = None,
+        manifest_callback: Callable[[DeviceConfig], str] | None = None,
+    ) -> None:
+        self.codename = codename
+        self.device_label = device_label
+        self.config_path = config_path
+        self._saved_config = config.model_copy(deep=True)
+        self.device_tree = config.device_tree
+        self.device_tree_branch = config.device_tree_branch
+        self.project_candidates = {
+            key.lower(): list(value) for key, value in (project_candidates or {}).items()
+        }
+        self.projects: list[EditableProject] = []
+        for project in config.projects:
+            candidates = list(self.project_candidates.get(project.path.lower(), []))
+            if not any(
+                candidate.full_name.lower() == project.repository.lower()
+                for candidate in candidates
+            ):
+                candidates.insert(
+                    0,
+                    RepositoryCandidate(
+                        full_name=project.repository, detail="configured"
+                    ),
+                )
+            self.projects.append(
+                EditableProject(
+                    path=project.path,
+                    repository=project.repository,
+                    branch=project.branch,
+                    kind=project.kind,
+                    enabled=project.enabled,
+                    branch_source=project.branch_source,
+                    candidates=candidates,
+                    branches=None,
+                )
+            )
+
+        self.device_tree_candidates = list(device_tree_candidates or [])
+        if self.device_tree and not any(
+            candidate.full_name.lower() == self.device_tree.lower()
+            for candidate in self.device_tree_candidates
+        ):
+            self.device_tree_candidates.insert(
+                0,
+                RepositoryCandidate(
+                    full_name=self.device_tree,
+                    default_branch=self.device_tree_branch,
+                    detail="configured",
+                ),
+            )
+        self.dependency_rows = list(dependency_rows or [])
+        self.branch_loader = branch_loader or (lambda _repo: [])
+        self.save_callback = save_callback or (lambda _cfg: "Configuration saved.")
+        self.manifest_callback = manifest_callback or (
+            lambda _cfg: "Local manifest generation is not configured."
+        )
+
+        self.view_stack: list[ViewState] = [ViewState(ViewName.ROOT)]
+        self.dialog: Dialog | None = None
+        self.status_message = ""
+        self.exit_requested = False
+
+    # ---------------------------------------------------------------- deriving
+
+    def to_config(self) -> DeviceConfig:
+        return DeviceConfig(
+            schema_version=1,
+            codename=self.codename,
+            device_tree=self.device_tree,
+            device_tree_branch=self.device_tree_branch,
+            projects=[
+                ConfigProject(
+                    path=project.path,
+                    repository=project.repository,
+                    branch=project.branch,
+                    kind=project.kind,
+                    enabled=project.enabled,
+                    branch_source=project.branch_source,
+                )
+                for project in self.projects
+            ],
+        )
+
+    @property
+    def dirty(self) -> bool:
+        return self.to_config() != self._saved_config
+
+    def _project(self, path: str | None) -> EditableProject | None:
+        if path is None:
+            return None
+        return next((p for p in self.projects if p.path == path), None)
+
+    def _group_projects(self, group_key: str) -> list[EditableProject]:
+        kinds = next(
+            (group[2] for group in GROUPS if group[0] == group_key), ()
+        )
+        return [project for project in self.projects if project.kind in kinds]
+
+    def breadcrumb(self) -> str:
+        view = self.view_stack[-1]
+        parts = ["Main Menu"]
+        if view.name is ViewName.DEVICE_TREE:
+            parts.append("Device Tree")
+        elif view.name is ViewName.PROJECT_LIST:
+            label = next((g[1] for g in GROUPS if g[0] == view.context), "Projects")
+            parts.append(label)
+        elif view.name is ViewName.PROJECT_DETAIL:
+            parts.append(f"Project {view.context}")
+        elif view.name is ViewName.BRANCH_LIST:
+            parts.append("Branch Selection")
+        elif view.name is ViewName.REPO_LIST:
+            parts.append("Repository Selection")
+        elif view.name is ViewName.DEPENDENCIES:
+            parts.append("Dependency Report")
+        return " › ".join(parts)
+
+    # ----------------------------------------------------------------- entries
+
+    def entries(self) -> list[Entry]:
+        view = self.view_stack[-1]
+        if view.name is ViewName.ROOT:
+            entries = [
+                Entry(
+                    "device_tree",
+                    f"Device tree: {self.device_tree}  (branch: {self.device_tree_branch or 'unknown'})  --->",
+                    help=(
+                        "Select the device tree repository. Changing it resets dependency "
+                        "slots for the new tree."
+                    ),
+                )
+            ]
+            for group_key, group_label, _kinds in GROUPS:
+                count = len(self._group_projects(group_key))
+                if count:
+                    entries.append(
+                        Entry(
+                            f"group:{group_key}",
+                            f"{group_label} ({count})  --->",
+                            help=f"Configure repositories and branches for {group_label.lower()}.",
+                        )
+                    )
+            entries.extend(
+                [
+                    Entry(
+                        "dependency_report",
+                        f"Dependency report ({len(self.dependency_rows)} rows)  --->",
+                        help="Read-only view of detected dependencies and verification statuses.",
+                    ),
+                    Entry(
+                        "save",
+                        "Save configuration",
+                        help=(
+                            f"Write the configuration file to {self.config_path}."
+                            if self.config_path
+                            else "Write the configuration file."
+                        ),
+                    ),
+                    Entry(
+                        "generate",
+                        "Save & generate local manifest",
+                        help="Save the configuration and write/update the local manifest XML.",
+                    ),
+                    Entry(
+                        "exit",
+                        "Exit",
+                        help="Close the configuration editor (prompts to save if modified).",
+                    ),
+                ]
+            )
+            return entries
+
+        if view.name is ViewName.DEVICE_TREE:
+            entries = []
+            for candidate in self.device_tree_candidates:
+                marker = "(*)" if candidate.full_name == self.device_tree else "( )"
+                label = f"{marker} {candidate.full_name}"
+                if candidate.detail:
+                    label += f"  [{candidate.detail}]"
+                if candidate.default_branch:
+                    label += f"  (default: {candidate.default_branch})"
+                entries.append(
+                    Entry(candidate.full_name, label, help="Select this device tree repository.")
+                )
+            return entries
+
+        if view.name is ViewName.PROJECT_LIST:
+            entries = []
+            for project in self._group_projects(view.context or "other"):
+                check = "[x]" if project.enabled else "[ ]"
+                entries.append(
+                    Entry(
+                        project.path,
+                        f"{check} {project.path} -> {project.repository}  "
+                        f"(branch: {project.branch})  --->",
+                        help=(
+                            "Enter: configure repository/branch. Space: include or exclude "
+                            "this project."
+                        ),
+                    )
+                )
+            return entries
+
+        if view.name is ViewName.PROJECT_DETAIL:
+            project = self._project(view.context)
+            if project is None:
+                return []
+            check = "[*]" if project.enabled else "[ ]"
+            return [
+                Entry(
+                    "enabled",
+                    f"{check} Include this project",
+                    help="Space/Enter toggles whether this project is written to the manifest.",
+                ),
+                Entry(
+                    "branch",
+                    f"Branch: {project.branch}  --->",
+                    help=f"Choose the branch for {project.repository} (loaded when opened).",
+                ),
+                Entry(
+                    "repository",
+                    f"Repository: {project.repository}  --->",
+                    help="Choose an alternative repository for this destination path.",
+                ),
+            ]
+
+        if view.name is ViewName.BRANCH_LIST:
+            project = self._project(view.context)
+            if project is None or not project.branches:
+                return []
+            entries = []
+            for branch in project.branches:
+                marker = "(*)" if branch.name == project.branch else "( )"
+                suffix = f"  {branch.label}" if branch.label else ""
+                entries.append(
+                    Entry(
+                        branch.name,
+                        f"{marker} {branch.name}{suffix}",
+                        help=f"Select branch '{branch.name}' for {project.repository}.",
+                    )
+                )
+            return entries
+
+        if view.name is ViewName.REPO_LIST:
+            project = self._project(view.context)
+            if project is None:
+                return []
+            entries = []
+            for candidate in project.candidates:
+                marker = "(*)" if candidate.full_name.lower() == project.repository.lower() else "( )"
+                label = f"{marker} {candidate.full_name}"
+                if candidate.detail:
+                    label += f"  [{candidate.detail}]"
+                if candidate.default_branch:
+                    label += f"  (default: {candidate.default_branch})"
+                entries.append(
+                    Entry(
+                        candidate.full_name,
+                        label,
+                        help=f"Use repository '{candidate.full_name}' for path '{project.path}'.",
+                    )
+                )
+            return entries
+
+        # DEPENDENCIES: read-only rows
+        if not self.dependency_rows:
+            return [
+                Entry(
+                    "row:none",
+                    "No dependencies detected.",
+                    help="Press Esc or Enter to go back.",
+                    selectable=False,
+                )
+            ]
+        return [
+            Entry(
+                f"row:{index}",
+                row,
+                help="Read-only dependency information. Press Esc or Enter to go back.",
+                selectable=False,
+            )
+            for index, row in enumerate(self.dependency_rows)
+        ]
+
+    def current_index(self) -> int:
+        entries = self.entries()
+        if not entries:
+            return 0
+        view = self.view_stack[-1]
+        view.index = max(0, min(view.index, len(entries) - 1))
+        return view.index
+
+    def current_entry(self) -> Entry | None:
+        entries = self.entries()
+        if not entries:
+            return None
+        return entries[self.current_index()]
+
+    def current_help(self) -> str:
+        if self.dialog is not None:
+            return "Use ←/→ (or ↑/↓) to choose an option, Enter to confirm, Esc to cancel."
+        entry = self.current_entry()
+        if entry is not None and entry.help:
+            return entry.help
+        return self.legend()
+
+    def legend(self) -> str:
+        return LEGEND
+
+    # ------------------------------------------------------------------- input
+
+    def handle_key(self, key: str) -> None:
+        if self.exit_requested:
+            return
+        if self.dialog is not None:
+            self._handle_dialog_key(key)
+            return
+
+        self.status_message = ""
+        if key in ("HELP", "?", "h"):
+            self._open_help()
+            return
+        if key in ("SAVE", "s"):
+            self._save_config(show_dialog=True)
+            return
+        if key in ("QUIT", "q"):
+            self._request_exit()
+            return
+
+        entries = self.entries()
+        view = self.view_stack[-1]
+        if key in ("UP", "k"):
+            if entries:
+                view.index = max(0, min(view.index, len(entries) - 1) - 1)
+            return
+        if key in ("DOWN", "j"):
+            if entries:
+                view.index = min(len(entries) - 1, max(0, view.index) + 1)
+            return
+        if key in ("ESC", "LEFT", "BACKSPACE"):
+            if len(self.view_stack) > 1:
+                self.view_stack.pop()
+            else:
+                self._request_exit()
+            return
+        if key == "SPACE":
+            self._handle_space(entries)
+            return
+        if key in ("ENTER", "RIGHT"):
+            self._handle_enter(entries)
+
+    def _handle_space(self, entries: list[Entry]) -> None:
+        view = self.view_stack[-1]
+        if not entries:
+            return
+        index = self.current_index()
+        if view.name is ViewName.PROJECT_LIST:
+            project = self._group_projects(view.context or "other")[index]
+            project.enabled = not project.enabled
+            self.status_message = (
+                f"{'Enabled' if project.enabled else 'Disabled'} project '{project.path}'."
+            )
+        elif view.name is ViewName.PROJECT_DETAIL:
+            entry = entries[index]
+            if entry.key == "enabled":
+                project = self._project(view.context)
+                if project is not None:
+                    project.enabled = not project.enabled
+                    self.status_message = (
+                        f"{'Enabled' if project.enabled else 'Disabled'} project "
+                        f"'{project.path}'."
+                    )
+
+    def _handle_enter(self, entries: list[Entry]) -> None:
+        view = self.view_stack[-1]
+        if not entries:
+            return
+        index = self.current_index()
+
+        if view.name is ViewName.ROOT:
+            key = entries[index].key
+            if key == "device_tree":
+                current = next(
+                    (
+                        i
+                        for i, candidate in enumerate(self.device_tree_candidates)
+                        if candidate.full_name.lower() == self.device_tree.lower()
+                    ),
+                    0,
+                )
+                self.view_stack.append(ViewState(ViewName.DEVICE_TREE, index=current))
+            elif key.startswith("group:"):
+                self.view_stack.append(
+                    ViewState(ViewName.PROJECT_LIST, context=key.split(":", 1)[1], index=0)
+                )
+            elif key == "dependency_report":
+                self.view_stack.append(ViewState(ViewName.DEPENDENCIES, index=0))
+            elif key == "save":
+                self._save_config(show_dialog=True)
+            elif key == "generate":
+                self._generate_manifest()
+            elif key == "exit":
+                self._request_exit()
+            return
+
+        if view.name is ViewName.DEVICE_TREE:
+            candidate = self.device_tree_candidates[index]
+            if candidate.full_name.lower() != self.device_tree.lower():
+                self.device_tree = candidate.full_name
+                self.device_tree_branch = candidate.default_branch
+                self.projects = []
+                self.status_message = (
+                    f"Device tree changed to {candidate.full_name}; dependency slots were "
+                    "reset. Save/generate or reopen menuconfig to configure the new dependencies."
+                )
+            else:
+                self.status_message = "Device tree unchanged."
+            self.view_stack.pop()
+            return
+
+        if view.name is ViewName.PROJECT_LIST:
+            project = self._group_projects(view.context or "other")[index]
+            self.view_stack.append(
+                ViewState(ViewName.PROJECT_DETAIL, context=project.path, index=0)
+            )
+            return
+
+        if view.name is ViewName.PROJECT_DETAIL:
+            project = self._project(view.context)
+            if project is None:
+                return
+            key = entries[index].key
+            if key == "enabled":
+                project.enabled = not project.enabled
+                self.status_message = (
+                    f"{'Enabled' if project.enabled else 'Disabled'} project '{project.path}'."
+                )
+            elif key == "branch":
+                if self._load_branches(project):
+                    current = next(
+                        (
+                            i
+                            for i, branch in enumerate(project.branches or [])
+                            if branch.name == project.branch
+                        ),
+                        0,
+                    )
+                    self.view_stack.append(
+                        ViewState(ViewName.BRANCH_LIST, context=project.path, index=current)
+                    )
+            elif key == "repository":
+                current = next(
+                    (
+                        i
+                        for i, candidate in enumerate(project.candidates)
+                        if candidate.full_name.lower() == project.repository.lower()
+                    ),
+                    0,
+                )
+                self.view_stack.append(
+                    ViewState(ViewName.REPO_LIST, context=project.path, index=current)
+                )
+            return
+
+        if view.name is ViewName.BRANCH_LIST:
+            project = self._project(view.context)
+            if project is None or not project.branches:
+                return
+            choice = project.branches[index]
+            project.branch = choice.name
+            project.branch_source = "override"
+            self.status_message = f"Selected branch '{choice.name}' for {project.repository}."
+            self.view_stack.pop()
+            return
+
+        if view.name is ViewName.REPO_LIST:
+            project = self._project(view.context)
+            if project is None:
+                return
+            candidate = project.candidates[index]
+            if candidate.full_name.lower() != project.repository.lower():
+                project.repository = candidate.full_name
+                if candidate.default_branch:
+                    project.branch = candidate.default_branch
+                project.branch_source = "default"
+                project.branches = None
+                self.status_message = (
+                    f"Selected repository '{candidate.full_name}' for '{project.path}' "
+                    f"(branch: {project.branch})."
+                )
+            else:
+                self.status_message = "Repository unchanged."
+            self.view_stack.pop()
+            return
+
+        if view.name is ViewName.DEPENDENCIES:
+            self.view_stack.pop()
+
+    def _load_branches(self, project: EditableProject) -> bool:
+        if project.branches is not None:
+            return True
+        try:
+            choices = list(self.branch_loader(project.repository))
+        except Exception as exc:  # noqa: BLE001 - shown to the user in a dialog
+            self.dialog = Dialog(
+                "Branch lookup failed", [str(exc)], options=["OK"], kind="message"
+            )
+            return False
+        if not choices:
+            self.dialog = Dialog(
+                "Branches",
+                [f"No branches could be loaded for {project.repository}."],
+                options=["OK"],
+                kind="message",
+            )
+            return False
+        if not any(branch.name == project.branch for branch in choices):
+            choices.insert(0, BranchChoice(name=project.branch, label="current value"))
+        project.branches = choices
+        return True
+
+    # ---------------------------------------------------------------- actions
+
+    def _save_config(self, *, show_dialog: bool) -> bool:
+        config = self.to_config()
+        try:
+            message = self.save_callback(config)
+        except Exception as exc:  # noqa: BLE001 - shown in a dialog
+            self.dialog = Dialog(
+                "Save failed", [str(exc)], options=["OK"], kind="message"
+            )
+            return False
+        self._saved_config = config
+        lines = message.splitlines() or ["Configuration saved."]
+        self.status_message = lines[0]
+        if show_dialog:
+            self.dialog = Dialog(
+                "Configuration saved", lines, options=["OK"], kind="message"
+            )
+        return True
+
+    def _generate_manifest(self) -> None:
+        if not self._save_config(show_dialog=False):
+            return
+        try:
+            message = self.manifest_callback(self.to_config())
+        except Exception as exc:  # noqa: BLE001 - shown in a dialog
+            self.dialog = Dialog(
+                "Manifest generation failed", [str(exc)], options=["OK"], kind="message"
+            )
+            return
+        lines = message.splitlines() or ["Done."]
+        self.status_message = lines[0]
+        self.dialog = Dialog("Local manifest", lines, options=["OK"], kind="message")
+
+    def _request_exit(self) -> None:
+        if self.dirty:
+            self.dialog = Dialog(
+                "Exit",
+                ["Save your configuration before exiting?"],
+                options=["Yes", "No", "Cancel"],
+                selected=0,
+                kind="exit_save",
+            )
+        else:
+            self.exit_requested = True
+
+    def _open_help(self) -> None:
+        entry = self.current_entry()
+        lines = [entry.help] if entry is not None and entry.help else ["No help available."]
+        lines.append("")
+        lines.append(
+            "Keys: ↑/↓ or j/k move, Enter open/select, Space toggle, Esc/← back, "
+            "?/h help, s save, q quit."
+        )
+        self.dialog = Dialog("Help", lines, options=["OK"], kind="message")
+
+    def _handle_dialog_key(self, key: str) -> None:
+        dialog = self.dialog
+        if dialog is None:
+            return
+        if key in ("LEFT", "UP", "k"):
+            dialog.selected = (dialog.selected - 1) % len(dialog.options)
+            return
+        if key in ("RIGHT", "DOWN", "j"):
+            dialog.selected = (dialog.selected + 1) % len(dialog.options)
+            return
+        if key == "ESC":
+            self.dialog = None
+            return
+        if key in ("ENTER", "SPACE"):
+            choice = dialog.options[dialog.selected]
+            kind = dialog.kind
+            self.dialog = None
+            if kind == "exit_save":
+                if choice == "Yes":
+                    if self._save_config(show_dialog=False):
+                        self.exit_requested = True
+                elif choice == "No":
+                    self.exit_requested = True
+
+
+# -------------------------------------------------------------------- renderer
+
+
+def _fit(text: str, width: int) -> str:
+    text = text.replace("\t", " ")
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def _dialog_content(dialog: Dialog, width: int, rows: int) -> tuple[list[str], int | None]:
+    max_text = max([len(line) for line in dialog.lines] + [len(dialog.title) + 4, 20])
+    box_width = max(24, min(width - 4, max_text + 6))
+    inner_width = box_width - 2
+    body: list[str] = []
+    for line in dialog.lines:
+        wrapped = textwrap.wrap(line, width=max(4, inner_width - 2)) or [""]
+        body.extend(wrapped)
+    option_parts = [
+        f"[ {option} ]" if i == dialog.selected else f"  {option}  "
+        for i, option in enumerate(dialog.options)
+    ]
+    options_line = " ".join(option_parts)
+    max_body = max(1, rows - 4)
+    if len(body) > max_body:
+        body = body[: max_body - 1] + ["..."]
+
+    def box_line(text: str, left: str, right: str) -> str:
+        return left + text.center(inner_width)[:inner_width] + right
+
+    box = [
+        "┌" + f" {dialog.title} ".ljust(inner_width, "─") + "┐",
+        "├" + "─" * inner_width + "┤",
+    ]
+    for line in body:
+        box.append(box_line(line, "│", "│"))
+    option_box_index = len(box)
+    box.append(box_line(options_line, "│", "│"))
+    box.append("└" + "─" * inner_width + "┘")
+
+    left_pad = max(0, (width - box_width) // 2)
+    top_pad = max(0, (rows - len(box)) // 2)
+    content = [""] * top_pad + [" " * left_pad + line for line in box]
+    content += [""] * max(0, rows - len(content))
+    content = content[:rows]
+    highlight = 2 + top_pad + option_box_index
+    if highlight >= 2 + rows:
+        highlight = None
+    return [_fit(line, width) for line in content], highlight
+
+
+def render_screen(state: MenuConfigState, width: int = 80, height: int = 24) -> RenderedScreen:
+    """Render the current state into plain text lines for the terminal."""
+    width = max(40, width)
+    height = max(10, height)
+    content_rows = height - 6
+    lines: list[str] = []
+    dirty_mark = " *" if state.dirty else ""
+    title = (
+        f" .config - DroidTree Configuration ({state.codename}){dirty_mark}"
+        f"  —  {state.breadcrumb()}"
+    )
+    lines.append(_fit(title, width))
+    lines.append("─" * width)
+
+    highlight: int | None = None
+    if state.dialog is not None:
+        content, highlight = _dialog_content(state.dialog, width, content_rows)
+        lines.extend(content)
+    else:
+        entries = state.entries()
+        selected = state.current_index()
+        if not entries:
+            content = ["   (no entries)"]
+        else:
+            if len(entries) > content_rows:
+                start = max(
+                    0, min(selected - content_rows // 2, len(entries) - content_rows)
+                )
+            else:
+                start = 0
+            visible = entries[start : start + content_rows]
+            content = []
+            for offset, entry in enumerate(visible):
+                index = start + offset
+                cursor = " > " if index == selected else "   "
+                line = cursor + entry.label
+                if len(visible) < len(entries):
+                    if offset == 0 and start > 0:
+                        line += "  ▲"
+                    if offset == len(visible) - 1 and start + content_rows < len(entries):
+                        line += "  ▼"
+                content.append(_fit(line, width))
+                if index == selected:
+                    highlight = 2 + offset
+        content += [""] * max(0, content_rows - len(content))
+        lines.extend(content[:content_rows])
+
+    lines.append("─" * width)
+    lines.append(_fit(" " + state.current_help(), width))
+    lines.append(_fit(state.legend(), width))
+    status = state.status_message or (
+        f"Config: {state.config_path}" if state.config_path else ""
+    )
+    lines.append(_fit(" " + status, width))
+    return RenderedScreen(lines=lines, highlight=highlight)

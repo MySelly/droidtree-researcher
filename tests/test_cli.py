@@ -2,6 +2,8 @@
 
 from typer.testing import CliRunner
 
+from droidtree.models.dependency import DependencyKind
+
 from droidtree import __version__
 from droidtree.cli import app
 
@@ -927,8 +929,190 @@ def test_help_lists_all_commands() -> None:
         "dependencies",
         "manifest",
         "sync",
+        "menuconfig",
         "roms",
         "report",
         "history",
     ):
         assert command in result.output
+
+
+# --------------------------------------------------------------- menuconfig command
+
+
+def test_menuconfig_requires_tty(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["menuconfig", "garnet"])
+    assert result.exit_code == 1
+    assert "interactive terminal" in result.output
+
+
+def test_menuconfig_generate_writes_config_and_manifest(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    from droidtree import cli
+    from droidtree.commands import menuconfig as mc
+    from droidtree.core.device_config import load_device_config
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "_is_interactive", lambda: True)
+
+    def fake_ui(state):
+        entries = state.entries()
+        index = next(i for i, entry in enumerate(entries) if entry.key == "generate")
+        state.view_stack[-1].index = index
+        state.handle_key("ENTER")
+        state.exit_requested = True
+
+    monkeypatch.setattr(mc, "_run_menuconfig_ui", fake_ui)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "fix")]
+    try:
+        result = runner.invoke(app, ["menuconfig", "garnet"])
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []
+
+    assert result.exit_code == 0, result.output
+    cfg_path = tmp_path / "configs" / "garnet.config.json"
+    assert cfg_path.exists()
+    config = load_device_config(cfg_path)
+    assert config.codename == "garnet"
+    assert config.device_tree == "LineageOS/android_device_xiaomi_garnet"
+    assert config.device_tree_branch == "lineage-24.0"
+    assert {project.kind for project in config.projects} == {
+        DependencyKind.KERNEL,
+        DependencyKind.VENDOR,
+        DependencyKind.HARDWARE,
+    }
+    manifest = tmp_path / "manifests" / "garnet_local_manifest.xml"
+    assert manifest.exists()
+    root = ET.fromstring(manifest.read_text(encoding="utf-8"))
+    assert len(root.findall("project")) == 4
+    assert "menuconfig closed" in result.output
+
+
+def test_manifest_uses_menuconfig_file(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    from droidtree import cli
+    from droidtree.core.device_config import save_device_config
+    from droidtree.models.menuconfig import ConfigProject, DeviceConfig
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    _manifest_setup()
+    cfg_path = tmp_path / "my.config.json"
+    save_device_config(
+        DeviceConfig(
+            codename="garnet",
+            device_tree="LineageOS/android_device_xiaomi_garnet",
+            device_tree_branch="lineage-24.0",
+            projects=[
+                ConfigProject(
+                    path="kernel/xiaomi/sm7435",
+                    repository="LineageOS/android_kernel_xiaomi_sm7435",
+                    branch="lineage-23.0",
+                    kind=DependencyKind.KERNEL,
+                ),
+                ConfigProject(
+                    path="vendor/xiaomi/garnet",
+                    repository="TheMuppets/proprietary_vendor_xiaomi_garnet",
+                    branch="lineage-24.0",
+                    kind=DependencyKind.VENDOR,
+                ),
+                ConfigProject(
+                    path="hardware/xiaomi",
+                    repository="LineageOS/android_hardware_xiaomi",
+                    branch="lineage-24.0",
+                    kind=DependencyKind.HARDWARE,
+                    enabled=False,
+                ),
+            ],
+        ),
+        cfg_path,
+    )
+    try:
+        result = runner.invoke(
+            app, ["manifest", "garnet", "--config", str(cfg_path), "--print"]
+        )
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+    assert result.exit_code == 0, result.output
+    xml_text = result.output[result.output.index("<?xml"):]
+    root = ET.fromstring(xml_text)
+    projects = {p.attrib["path"]: p.attrib for p in root.findall("project")}
+    assert projects["kernel/xiaomi/sm7435"]["revision"] == "lineage-23.0"
+    assert (
+        projects["vendor/xiaomi/garnet"]["name"]
+        == "TheMuppets/proprietary_vendor_xiaomi_garnet"
+    )
+    assert "hardware/xiaomi" not in projects
+
+
+def test_manifest_config_codename_mismatch_exits_2(tmp_path, monkeypatch) -> None:
+    from droidtree.core.device_config import save_device_config
+    from droidtree.models.menuconfig import DeviceConfig
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    cfg_path = tmp_path / "other.config.json"
+    save_device_config(
+        DeviceConfig(codename="other", device_tree="o/r", device_tree_branch="main"),
+        cfg_path,
+    )
+    result = runner.invoke(
+        app, ["manifest", "garnet", "--config", str(cfg_path), "--print"]
+    )
+    assert result.exit_code == 2
+    assert "for codename 'other'" in result.output
+
+
+def test_sync_dry_run_uses_menuconfig_file(tmp_path, monkeypatch) -> None:
+    from droidtree.core.device_config import save_device_config
+    from droidtree.models.menuconfig import ConfigProject, DeviceConfig
+
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    cfg_path = tmp_path / "garnet.config.json"
+    save_device_config(
+        DeviceConfig(
+            codename="garnet",
+            device_tree="LineageOS/android_device_xiaomi_garnet",
+            device_tree_branch="lineage-24.0",
+            projects=[
+                ConfigProject(
+                    path="kernel/xiaomi/sm7435",
+                    repository="LineageOS/android_kernel_xiaomi_sm7435",
+                    branch="lineage-23.0",
+                    kind=DependencyKind.KERNEL,
+                ),
+            ],
+        ),
+        cfg_path,
+    )
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "sync",
+                "garnet",
+                "--workspace",
+                str(workspace),
+                "--config",
+                str(cfg_path),
+                "--dry-run",
+            ],
+        )
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+    assert result.exit_code == 0, result.output
+    assert "lineage-23.0" in result.output
+    assert calls == []

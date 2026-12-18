@@ -61,6 +61,10 @@ droidtree branches LineageOS/android_device_xiaomi_garnet --select lineage-24.0
 # 6. Detect kernel/vendor/hardware dependencies and match discovered repos
 droidtree dependencies LineageOS/android_device_xiaomi_garnet
 
+# 6b. Or configure interactively in a menuconfig-style terminal UI
+droidtree menuconfig garnet --device-tree LineageOS/android_device_xiaomi_garnet
+droidtree manifest garnet --config ~/.droidtree/configs/garnet.config.json
+
 # 7. Generate a validated local_manifest.xml (reviewable, never silently overwritten)
 droidtree manifest garnet --device-tree LineageOS/android_device_xiaomi_garnet
 # Choose repositories / branches explicitly if an inferred match is not what you want:
@@ -92,8 +96,9 @@ droidtree history 1 --format html --output /tmp/report.html
 | `droidtree analyze <owner/name>` | Version detection plus technical profile from build files (SoC, architecture, kernel references, ROM flavor, modules, proprietary files). Options: `--branch`, `--max-branch-lookups`, `--refresh`. |
 | `droidtree branches <owner/name>` | List branches with Android versions and latest commits; save/clear/pick a branch selection. Options: `--select BRANCH`, `--pick`, `--clear`, `--limit N`, `--refresh`. |
 | `droidtree dependencies <owner/name>` | Parse `*.dependencies`, kernel source paths, `inherit-product` paths and GitHub URLs; match against discovery results. Options: `--branch`, `--codename`, `--no-search`, `--refresh`. |
-| `droidtree manifest <codename>` | Build and validate `local_manifest.xml`. Options: `--device-tree`, `--branch owner/name=branch`, `--project path=owner/name`, `--exclude path`, `--output`, `--print`, `--force`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
-| `droidtree sync <codename>` | Inspect an Android Repo workspace, install the local manifest with approval, and run `repo sync`. Options: `--workspace`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--yes`, `--dry-run`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
+| `droidtree manifest <codename>` | Build and validate `local_manifest.xml`. Options: `--config PATH`, `--device-tree`, `--branch owner/name=branch`, `--project path=owner/name`, `--exclude path`, `--output`, `--print`, `--force`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
+| `droidtree sync <codename>` | Inspect an Android Repo workspace, install the local manifest with approval, and run `repo sync`. Options: `--workspace`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--yes`, `--dry-run`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
+| `droidtree menuconfig <codename>` | Kernel-style interactive TUI (`curses`) to configure the device tree, dependency repositories and branches, then save a `.config`-like JSON and generate the local manifest. Options: `--config`, `--device-tree`, `--limit`, `--refresh`. |
 | `droidtree roms <codename>` | Research ROM support and classify community builds, unofficial ports and related source repos. Options: `--limit`, `--offline`, `--refresh`. |
 | `droidtree report <codename>` | Generate JSON/HTML/TXT reports and save to SQLite. Options: `--device-tree`, `--branch`, `--format json,html,txt,all`, `--output-dir`, `--offline`, `--save/--no-save`, `--limit`, `--refresh`. |
 | `droidtree history [ID]` | List saved reports, or show one by ID. Options: `--codename`, `--limit`, `--format json/txt/html`, `--output PATH`. |
@@ -155,6 +160,43 @@ Official support is only claimed when the ROM's own support source lists the cod
 
 A repository in an official ROM GitHub organisation is reported as an **indicator** (`Official organisation repo — support not independently verified`), never as proof. Personal device tree repos are labelled unofficial personal ports; non-official organisation repos are community-maintained; kernel/vendor/other repos are related source code.
 
+## Menuconfig (Interactive Configuration)
+
+`droidtree menuconfig <codename>` opens a kernel-style terminal configuration screen (stdlib `curses`, no extra dependency). It requires an interactive TTY.
+
+```
+ .config - DroidTree Configuration (garnet) *  —  Main Menu
+────────────────────────────────────────────────────────────────
+ > Device tree: LineageOS/android_device_xiaomi_garnet  (branch: lineage-24.0)  --->
+   Kernel dependencies (1)  --->
+   Vendor dependencies (1)  --->
+   Hardware dependencies (1)  --->
+   Dependency report (3 rows)  --->
+   Save configuration
+   Save & generate local manifest
+   Exit
+────────────────────────────────────────────────────────────────
+ Select the device tree repository. Changing it resets dependency slots for the new tree.
+ ↑↓/jk Move   Enter Open/Select   Space Toggle   Esc/← Back   ? Help   s Save   q Quit
+```
+
+- **Device tree** — radio list `(*)` / `( )` of discovered device tree repositories. Changing it resets dependency slots because dependencies differ per tree.
+- **Kernel / Vendor / Hardware / Other dependencies** — checkbox lists `[x]` / `[ ]`; `Space` includes or excludes a project.
+- **Project submenu** (`Enter` on a project) — toggle inclusion, choose **Branch** from a lazily loaded list (shows Android version, last commit date and subject), or choose an alternative **Repository** among discovered candidates (resets the branch to that repo's default). You can choose a different branch for every repository.
+- **Dependency report** — read-only view of detected dependencies with verification statuses.
+- **Save configuration** — writes `~/.droidtree/configs/<codename>.config.json` (a `DeviceConfig`: device tree, per-path repository, branch, enabled flag).
+- **Save & generate local manifest** — saves the config and writes/updates the manifest XML (preserves an existing differing manifest, like `manifest`).
+- **Exit** — if modified, asks Yes / No / Cancel like `menuconfig`.
+
+The saved configuration can be consumed non-interactively:
+
+```bash
+droidtree manifest garnet --config ~/.droidtree/configs/garnet.config.json
+droidtree sync garnet --workspace . --config ~/.droidtree/configs/garnet.config.json
+```
+
+Explicit CLI flags (`--device-tree`, `--branch`, `--project`, `--exclude`) override the saved configuration. The UI state machine and text renderer live in `ui/menuconfig.py` and are unit tested without a terminal; `ui/curses_app.py` is the thin curses wrapper.
+
 ## Safety Model
 
 `manifest` and `sync` are built around "never harm the user's tree":
@@ -177,6 +219,7 @@ By default data lives in `~/.droidtree/` (override with `DROIDTREE_HOME`):
 ├── research.db               # SQLite research history
 ├── reports/                  # <codename>_report.json / .html / .txt
 ├── manifests/                # <codename>_local_manifest.xml
+├── configs/                  # <codename>.config.json (menuconfig configuration)
 └── branch_selections.json    # saved per-repository branch choices
 ```
 
@@ -190,6 +233,7 @@ src/droidtree/
 ├── commands/reporting.py        # report + history commands
 ├── core/
 │   ├── config.py                # data paths, Settings
+│   ├── device_config.py         # menuconfig config I/O + plan integration
 │   ├── cache.py                 # JSON file cache with TTL
 │   ├── github.py                # HTTPX GitHub client (auth, retries, rate limits, raw files)
 │   ├── discovery.py             # codename searches + repo classification
@@ -213,6 +257,9 @@ src/droidtree/
 │   ├── render.py                # JSON / TXT / HTML rendering helpers
 │   └── templates/               # Jinja2 HTML and TXT templates
 ├── database/history.py          # SQLite history store
+├── ui/
+│   ├── menuconfig.py            # pure menuconfig state machine + text renderer
+│   └── curses_app.py            # thin curses front-end
 └── utils/
 tests/                           # pytest suite (286 tests, no network needed)
 ```

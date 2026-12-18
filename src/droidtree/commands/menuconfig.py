@@ -1,0 +1,204 @@
+"""menuconfig-style interactive configuration command."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import typer
+from rich.console import Console
+from rich.markup import escape
+
+from droidtree.analyzers.branch_selection import list_branches
+from droidtree.analyzers.dependency_detection import detect_dependencies
+from droidtree.analyzers.manifest_generation import build_manifest_plan, save_manifest
+from droidtree.analyzers.repository_analysis import analyze_repository
+from droidtree.core.cache import JsonCache
+from droidtree.core.config import Settings
+from droidtree.core.device_config import (
+    apply_config_to_plan,
+    build_device_tree_candidates,
+    build_project_candidates,
+    config_from_plan,
+    default_config_path,
+    format_dependency_rows,
+    load_device_config,
+    make_branch_choices,
+    save_device_config,
+)
+from droidtree.core.discovery import discover_device, normalize_codename
+from droidtree.core.evaluation import evaluate_discovery
+from droidtree.core.github import GitHubClient, GitHubError
+from droidtree.models.manifest import ManifestWriteStatus
+from droidtree.ui.menuconfig import MenuConfigState
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def register(app: typer.Typer) -> None:
+    """Attach the menuconfig command to the main Typer application."""
+    app.command("menuconfig")(menuconfig_cmd)
+
+
+def _is_interactive() -> bool:
+    import sys
+
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _run_menuconfig_ui(state: MenuConfigState) -> None:
+    from droidtree.ui.curses_app import run_curses_ui
+
+    run_curses_ui(state)
+
+
+def menuconfig_cmd(
+    codename: str = typer.Argument(..., help="Device codename, e.g. garnet"),
+    config_file: Path | None = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Configuration file to load/save (default: <data-dir>/configs/<codename>.config.json).",
+    ),
+    device_tree: str | None = typer.Option(
+        None,
+        "--device-tree",
+        "-d",
+        help="Device tree repository to start from (default: auto-select).",
+    ),
+    limit: int = typer.Option(
+        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """Open a kernel-style menuconfig UI to configure repositories and branches."""
+    try:
+        clean = normalize_codename(codename)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    if not _is_interactive():
+        err_console.print(
+            "[red]Error:[/red] menuconfig requires an interactive terminal (TTY). "
+            "Run it directly in a terminal, or use the non-interactive commands."
+        )
+        raise typer.Exit(1)
+
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    cfg_path = config_file or default_config_path(settings, clean)
+
+    existing = None
+    if cfg_path.exists():
+        try:
+            existing = load_device_config(cfg_path)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise typer.Exit(2) from None
+        if existing.codename.lower() != clean.lower():
+            err_console.print(
+                f"[red]Error:[/red] Configuration file '{escape(str(cfg_path))}' belongs to "
+                f"codename '{escape(existing.codename)}'."
+            )
+            raise typer.Exit(2)
+
+    chosen_dt = device_tree or (existing.device_tree if existing else None)
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            discovery = discover_device(clean, client, per_page=limit)
+            if discovery.fatal_error and not discovery.repositories:
+                err_console.print(f"[red]GitHub error:[/red] {escape(discovery.fatal_error)}")
+                raise typer.Exit(1)
+            evaluated = evaluate_discovery(discovery)
+            plan = build_manifest_plan(
+                clean, client, evaluated, device_tree=chosen_dt, verify_branches=False
+            )
+            analysis = analyze_repository(
+                plan.device_tree, client, branch=plan.device_tree_branch or None
+            )
+            dependency_report = detect_dependencies(
+                plan.device_tree,
+                client,
+                branch=plan.device_tree_branch or None,
+                analysis=analysis,
+                discovered=evaluated.repositories,
+                codename=plan.codename or clean,
+            )
+            base_config = config_from_plan(plan)
+            config = existing if existing is not None else base_config
+
+            def branch_loader(repo_name: str):
+                listing = list_branches(repo_name, client, limit=30)
+                return make_branch_choices(listing.branches)
+
+            def save_callback(cfg) -> str:
+                save_device_config(cfg, cfg_path)
+                enabled = sum(1 for project in cfg.projects if project.enabled)
+                return (
+                    f"Configuration saved to {cfg_path}\n"
+                    f"Device tree: {cfg.device_tree} @ {cfg.device_tree_branch or 'unknown'}\n"
+                    f"Projects: {len(cfg.projects)} ({enabled} enabled)"
+                )
+
+            def manifest_callback(cfg) -> str:
+                plan2 = apply_config_to_plan(cfg, client, evaluated, verify_branches=False)
+                if plan2.conflicts:
+                    lines = ["Manifest not generated due to conflicts:"]
+                    lines.extend(f"- {conflict}" for conflict in plan2.conflicts)
+                    return "\n".join(lines)
+                target = settings.manifests_dir / f"{clean}_local_manifest.xml"
+                result = save_manifest(plan2, target, force=False)
+                if result.status is ManifestWriteStatus.UNCHANGED:
+                    return f"Local manifest unchanged: {result.path}"
+                if result.status is ManifestWriteStatus.REFUSED:
+                    return (
+                        f"Existing manifest differs and was preserved: {result.path}\n"
+                        f"Run 'droidtree manifest {clean} --config {cfg_path} --force' "
+                        "to overwrite."
+                    )
+                return (
+                    f"Local manifest written: {result.path}\n"
+                    f"Projects: {len(plan2.projects)}"
+                )
+
+            state = MenuConfigState(
+                codename=clean,
+                device_label=(
+                    f"{discovery.device.manufacturer or 'unknown manufacturer'} {clean}"
+                ),
+                config=config,
+                config_path=str(cfg_path),
+                device_tree_candidates=build_device_tree_candidates(
+                    evaluated.repositories, config.device_tree, config.device_tree_branch
+                ),
+                project_candidates=build_project_candidates(
+                    plan, dependency_report, evaluated.repositories, plan.codename or clean
+                ),
+                dependency_rows=format_dependency_rows(dependency_report),
+                branch_loader=branch_loader,
+                save_callback=save_callback,
+                manifest_callback=manifest_callback,
+            )
+            _run_menuconfig_ui(state)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    if cfg_path.exists():
+        console.print(
+            f"[green]menuconfig closed.[/green] Configuration file: {escape(str(cfg_path))}"
+        )
+    else:
+        console.print("[dim]menuconfig closed without saving a configuration.[/dim]")
+
