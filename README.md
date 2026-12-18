@@ -11,7 +11,7 @@ Under incremental development:
 - [x] Stage 3 — Repository evaluation and scoring
 - [x] Stage 4 — Android version detection
 - [x] Stage 5 — Device tree / kernel / vendor analysis
-- [ ] Stage 6 — Dependency relationship detection
+- [x] Stage 6 — Dependency relationship detection
 - [ ] Stage 7 — Branch selection
 - [ ] Stage 8 — Local manifest generation
 - [ ] Stage 9 — Safe repository synchronization

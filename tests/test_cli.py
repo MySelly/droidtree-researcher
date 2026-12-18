@@ -268,3 +268,59 @@ def test_analyze_renders_device_tree_profile(tmp_path, monkeypatch) -> None:
     assert "kernel/nothing/sm7325" in result.output
     assert "LineageOS" in result.output
     assert "Android 15" in result.output
+
+
+# ----------------------------------------------------------- dependencies command
+
+
+class _DepsFakeGitHubClient(_FakeVersionGitHubClient):
+    search_items: list[dict] = []
+
+    def search_repositories(self, query: str, **kwargs):
+        if "kernel" in query:
+            return self.search_items
+        return []
+
+
+def test_dependencies_renders_report(tmp_path, monkeypatch) -> None:
+    import json
+
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _DepsFakeGitHubClient)
+    # The inherited fake methods read the base-class attributes.
+    _FakeVersionGitHubClient.repo = {"default_branch": "lineage-22.2", "pushed_at": None}
+    _FakeVersionGitHubClient.branches = [{"name": "lineage-22.2", "commit": {"sha": "abc"}}]
+    _FakeVersionGitHubClient.commits = {"lineage-22.2": [_commit_item(5, "fix")]}
+    _FakeVersionGitHubClient.files = {
+        "AndroidProducts.mk": "PRODUCT_MAKEFILES := $(LOCAL_DIR)/lineage_Spacewar.mk\n",
+        "BoardConfig.mk": "TARGET_KERNEL_SOURCE := kernel/nothing/sm7325\n",
+        "device.mk": "$(call inherit-product, vendor/nothing/Spacewar/Spacewar-vendor.mk)\n",
+        "lineage_Spacewar.mk": (
+            "$(call inherit-product, vendor/lineage/config/common_full_phone.mk)\n"
+            "PRODUCT_NAME := lineage_Spacewar\n"
+            "PRODUCT_DEVICE := Spacewar\n"
+        ),
+        "lineage.dependencies": json.dumps(
+            [{"repository": "android_kernel_nothing_sm7325", "target_path": "kernel/nothing/sm7325"}]
+        ),
+    }
+    item = _api_item(10, "LineageOS/android_kernel_nothing_sm7325")
+    item["owner"]["type"] = "Organization"
+    _DepsFakeGitHubClient.search_items = [item]
+    try:
+        result = runner.invoke(
+            app, ["dependencies", "LineageOS/android_device_nothing_Spacewar"]
+        )
+    finally:
+        _DepsFakeGitHubClient.search_items = []
+        _FakeVersionGitHubClient.files = {}
+
+    assert result.exit_code == 0
+    assert "Detected Dependencies" in result.output
+    assert "Verified" in result.output
+    assert "kernel/nothing/sm7325" in result.output
+    assert "LineageOS/android_kernel_nothing_sm7325" in result.output
+    assert "LineageOS" in result.output  # ROM flavor

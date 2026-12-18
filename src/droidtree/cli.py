@@ -11,6 +11,10 @@ from rich.panel import Panel
 from rich.table import Table
 
 from droidtree import __version__
+from droidtree.analyzers.dependency_detection import (
+    detect_dependencies,
+    self_device_path,
+)
 from droidtree.analyzers.repository_analysis import analyze_repository
 from droidtree.analyzers.version_detection import detect_android_version
 from droidtree.core.cache import JsonCache
@@ -19,6 +23,7 @@ from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
 from droidtree.models.analysis import RepositoryAnalysis
+from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
 from droidtree.models.version import (
@@ -44,6 +49,12 @@ _EVIDENCE_STYLES = {
     EvidenceLevel.INFERRED_BRANCH: "cyan",
     EvidenceLevel.INFERRED_BUILD_FILE: "yellow",
     EvidenceLevel.ESTIMATED: "magenta",
+}
+_DEPENDENCY_STATUS_STYLES = {
+    MatchStatus.VERIFIED: "green",
+    MatchStatus.INFERRED: "cyan",
+    MatchStatus.UNRESOLVED: "red",
+    MatchStatus.PLATFORM_PROVIDED: "blue",
 }
 
 app = typer.Typer(
@@ -314,6 +325,160 @@ def _render_analysis(analysis: RepositoryAnalysis) -> None:
                 expand=False,
             )
         )
+
+
+@app.command("dependencies")
+def dependencies_cmd(
+    repository: str = typer.Argument(
+        ..., help="Device tree (or kernel/vendor) repository as owner/name"
+    ),
+    branch: str | None = typer.Option(
+        None, "--branch", "-b", help="Branch to analyze (default: repository default branch)."
+    ),
+    codename: str | None = typer.Option(
+        None, "--codename", "-c", help="Override codename used for GitHub discovery matching."
+    ),
+    no_search: bool = typer.Option(
+        False, "--no-search", help="Skip GitHub discovery; only extract dependency references."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """Detect kernel, vendor, hardware and platform dependencies of a device tree."""
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    fatal_discovery_error: str | None = None
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            analysis = analyze_repository(repository, client, branch=branch)
+            code = codename or analysis.codename or self_device_path(repository)[1]
+            discovered: list[Repository] | None = None
+            discovery_notes: list[str] = []
+            if not no_search and code:
+                discovery = discover_device(code, client)
+                evaluation = evaluate_discovery(discovery)
+                discovered = evaluation.repositories
+                if discovery.fatal_error:
+                    fatal_discovery_error = discovery.fatal_error
+                for error in discovery.errors:
+                    discovery_notes.append(f"GitHub discovery: {error}")
+            report = detect_dependencies(
+                repository,
+                client,
+                branch=branch,
+                analysis=analysis,
+                discovered=discovered,
+                codename=code,
+            )
+            report.notes.extend(discovery_notes)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    _render_dependency_report(report)
+    if fatal_discovery_error:
+        err_console.print(f"[red]GitHub error:[/red] {escape(fatal_discovery_error)}")
+        raise typer.Exit(1)
+
+
+def _render_dependency_report(report: DependencyReport) -> None:
+    dep_files = ", ".join(report.dependency_files) if report.dependency_files else "none found"
+    if report.searched_codename is not None:
+        discovery_line = (
+            f"searched codename '{escape(report.searched_codename)}' — "
+            f"{report.discovery_repository_count or 0} repositories compared"
+        )
+    else:
+        discovery_line = "GitHub discovery skipped or unavailable"
+
+    lines = [
+        f"Repository: [bold]{escape(report.repository)}[/bold]",
+        f"Branch: [bold]{escape(report.branch)}[/bold]",
+        f"Codename: {_fmt_value(report.codename)}",
+        f"ROM flavor: {_fmt_value(report.rom_flavor)}",
+        f"Dependency files parsed: {escape(dep_files)}",
+        f"Build files scanned: {len(report.scanned_files)}",
+        f"Repository matching: {discovery_line}",
+    ]
+    console.print(Panel("\n".join(lines), title="Dependencies", expand=False))
+
+    if report.dependencies:
+        table = Table(title="Detected Dependencies", title_justify="left")
+        table.add_column("Kind", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Target path / Reference", overflow="fold")
+        table.add_column("Matched / suggested repository", overflow="fold")
+        table.add_column("Evidence", overflow="fold")
+
+        for dep in report.dependencies:
+            status_style = _DEPENDENCY_STATUS_STYLES[dep.status]
+            status_cell = f"[{status_style}]{dep.status.label}[/{status_style}]"
+
+            target_lines: list[str] = []
+            if dep.target_path:
+                target_lines.append(escape(dep.target_path))
+            if dep.repository:
+                target_lines.append(f"repo: {escape(dep.repository)}")
+            target_cell = "\n".join(target_lines) if target_lines else "[dim]—[/dim]"
+
+            matched_lines: list[str] = []
+            if dep.matched_repository is not None:
+                matched = dep.matched_repository
+                label = escape(matched.full_name)
+                if matched.evaluation is not None:
+                    cls_style = _CLASS_STYLES[matched.evaluation.classification]
+                    label += (
+                        f" [dim][[/dim][{cls_style}]{matched.evaluation.classification.short_label}"
+                        f"[/{cls_style}], {matched.evaluation.confidence}[dim]][/dim]"
+                    )
+                matched_lines.append(label)
+            elif dep.suggested_repository:
+                matched_lines.append(
+                    f"[dim]suggested: {escape(dep.suggested_repository)}[/dim]"
+                )
+            if dep.other_matches:
+                shown = dep.other_matches[:5]
+                extra = len(dep.other_matches) - len(shown)
+                suffix = f" (+{extra} more)" if extra > 0 else ""
+                matched_lines.append(
+                    "[dim]other matches: " + escape(", ".join(shown)) + escape(suffix) + "[/dim]"
+                )
+            matched_cell = "\n".join(matched_lines) if matched_lines else "[dim]—[/dim]"
+
+            evidence_lines = []
+            if dep.sources:
+                evidence_lines.append(f"[dim]{escape(', '.join(dep.sources))}[/dim]")
+            evidence_lines.extend(escape(item) for item in dep.evidence)
+            evidence_cell = "\n".join(evidence_lines) if evidence_lines else "[dim]—[/dim]"
+
+            table.add_row(
+                escape(dep.kind.label),
+                status_cell,
+                target_cell,
+                matched_cell,
+                evidence_cell,
+            )
+        console.print(table)
+    else:
+        console.print("[yellow]No dependencies detected in the inspected files.[/yellow]")
+
+    if report.notes:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(note)}" for note in report.notes),
+                title="Notes",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+    console.print(Panel(escape(report.summary), title="Summary", border_style="cyan", expand=False))
 
 
 def _render_version_report(report: VersionReport) -> None:
