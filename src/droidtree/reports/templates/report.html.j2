@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DroidTree Report — {{ report.codename }}</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --card: #ffffff; --text: #1c2430; --muted: #5c6b7c;
+      --border: #dce2ea; --accent: #2563eb;
+      --green-bg: #e7f6ec; --green-fg: #166534;
+      --blue-bg: #e8f0fe; --blue-fg: #1d4ed8;
+      --yellow-bg: #fff6db; --yellow-fg: #8a5a00;
+      --red-bg: #fdeaea; --red-fg: #b91c1c;
+      --gray-bg: #eef1f5; --gray-fg: #475569;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141a; --card: #171e27; --text: #e6edf3; --muted: #9aa7b6;
+        --border: #2a3441; --accent: #60a5fa;
+        --green-bg: #103321; --green-fg: #6ee7a8;
+        --blue-bg: #12294a; --blue-fg: #93c5fd;
+        --yellow-bg: #3a2c0a; --yellow-fg: #fcd34d;
+        --red-bg: #3d1414; --red-fg: #fca5a5;
+        --gray-bg: #1f2937; --gray-fg: #cbd5e1;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px 16px; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    main { max-width: 1100px; margin: 0 auto; }
+    h1 { font-size: 1.6rem; margin: 0 0 4px; }
+    h2 { font-size: 1.2rem; margin: 32px 0 12px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    h3 { font-size: 1.05rem; margin: 0 0 8px; }
+    .meta { color: var(--muted); font-size: 0.9rem; }
+    .summary { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+               border-radius: 8px; padding: 12px 16px; margin: 16px 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+            padding: 16px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 20px; }
+    .field { font-size: 0.9rem; }
+    .field .k { color: var(--muted); display: block; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+    .b-official, .b-official_verified, .b-verified, .b-supported, .b-info, .b-green { background: var(--green-bg); color: var(--green-fg); }
+    .b-community, .b-community_maintained, .b-inferred, .b-platform, .b-blue { background: var(--blue-bg); color: var(--blue-fg); }
+    .b-personal, .b-official_org_repo, .b-warning, .b-not_listed, .b-yellow { background: var(--yellow-bg); color: var(--yellow-fg); }
+    .b-unverified, .b-unresolved, .b-error, .b-not_found, .b-red { background: var(--red-bg); color: var(--red-fg); }
+    .b-unknown, .b-not_applicable, .b-other { background: var(--gray-bg); color: var(--gray-fg); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    ul.plain { margin: 6px 0 0; padding-left: 18px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
+    a { color: var(--accent); }
+    .issues li { margin-bottom: 6px; }
+    .muted { color: var(--muted); }
+    details summary { cursor: pointer; color: var(--accent); }
+    footer { margin-top: 32px; color: var(--muted); font-size: 0.8rem; text-align: center; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>DroidTree Research Report</h1>
+    <div class="meta">
+      Codename <strong>{{ report.codename }}</strong> · Generated {{ format_dt(report.generated_at) }} · Schema v{{ report.schema_version }}
+    </div>
+  </header>
+
+  <div class="summary">{{ report.summary }}</div>
+
+  <h2>Device</h2>
+  <div class="card">
+    <div class="grid">
+      <div class="field"><span class="k">Codename</span>{{ report.device.codename }}</div>
+      <div class="field"><span class="k">Manufacturer</span>{{ report.device.manufacturer or "unknown" }}
+        <span class="muted">({{ "inferred from repository names" if report.device.manufacturer_inferred else "declared in build files" }})</span>
+      </div>
+      <div class="field"><span class="k">ROM flavor</span>{{ report.rom_flavor or "unknown" }}</div>
+    </div>
+    {% if report.device.evidence %}
+    <ul class="plain">
+      {% for line in report.device.evidence %}<li><code>{{ line }}</code></li>{% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+
+  <h2>Compatibility Issues ({{ report.issues|length }})</h2>
+  <div class="card">
+    {% if report.issues %}
+    <ul class="plain issues">
+      {% for issue in report.issues %}
+      <li><span class="badge b-{{ issue.severity }}">{{ issue.severity }}</span>
+        <span class="muted">[{{ issue.category }}]</span> {{ issue.message }}</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">No compatibility issues detected.</p>
+    {% endif %}
+  </div>
+
+  <h2>Selected Repositories ({{ report.selected_repositories|length }})</h2>
+  {% for entry in report.selected_repositories %}
+  <div class="card">
+    <h3>
+      <span class="badge b-other">{{ entry.role.label }}</span>
+      <a href="{{ entry.repository.html_url }}">{{ entry.repository.full_name }}</a>
+    </h3>
+    <div class="grid">
+      <div class="field"><span class="k">Owner</span>{{ entry.repository.owner }} <span class="muted">({{ entry.repository.owner_type or "type unknown" }})</span></div>
+      <div class="field"><span class="k">Branch</span>{{ entry.branch or "not determined" }}
+        {% if entry.branch_source %}<span class="muted">({{ entry.branch_source }})</span>{% endif %}</div>
+      <div class="field"><span class="k">Dependency status</span>{{ entry.dependency_status or "—" }}</div>
+      <div class="field"><span class="k">Stars / Forks</span>{{ entry.repository.stars }} / {{ entry.repository.forks }}</div>
+      <div class="field"><span class="k">Created</span>{{ format_date(entry.repository.created_at) }}</div>
+      <div class="field"><span class="k">Updated / Last push</span>{{ format_date(entry.repository.updated_at) }} / {{ format_date(entry.repository.pushed_at) }}</div>
+      {% if entry.repository.archived %}<div class="field"><span class="k">Archived</span>yes</div>{% endif %}
+      {% if entry.repository.is_fork %}<div class="field"><span class="k">Fork</span>yes</div>{% endif %}
+    </div>
+    {% if entry.repository.description %}<p>{{ entry.repository.description }}</p>{% endif %}
+
+    {% if entry.repository.evaluation %}
+    <p>
+      <span class="badge b-{{ entry.repository.evaluation.classification.value }}">
+        {{ entry.repository.evaluation.classification.label }}
+      </span>
+      <strong>Confidence {{ entry.repository.evaluation.confidence }}/100</strong>
+      — {{ entry.repository.evaluation.classification_reason }}
+    </p>
+    <details>
+      <summary>Score factors</summary>
+      <ul class="plain">
+        {% for factor in entry.repository.evaluation.factors %}
+        <li><code>{{ "%+d"|format(factor.points) }}</code> <strong>{{ factor.label }}</strong> — {{ factor.detail }}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
+    {% if entry.evidence %}
+    <ul class="plain">
+      {% for item in entry.evidence %}<li><code>{{ item }}</code></li>{% endfor %}
+    </ul>
+    {% endif %}
+
+    {% if entry.analysis %}
+    <h3>Build analysis</h3>
+    <div class="grid">
+      <div class="field"><span class="k">Codename</span>{{ entry.analysis.codename or "—" }}</div>
+      <div class="field"><span class="k">Manufacturer / Brand</span>{{ entry.analysis.manufacturer or "—" }} / {{ entry.analysis.brand or "—" }}</div>
+      <div class="field"><span class="k">Model</span>{{ entry.analysis.model or "—" }}</div>
+      <div class="field"><span class="k">Product name</span>{{ entry.analysis.product_name or "—" }}</div>
+      <div class="field"><span class="k">SoC platform</span>{{ entry.analysis.soc_platform or "—" }}</div>
+      <div class="field"><span class="k">Architecture</span>{{ entry.analysis.target_arch or "—" }}{% if entry.analysis.target_arch_variant %} ({{ entry.analysis.target_arch_variant }}){% endif %}</div>
+      <div class="field"><span class="k">ABIs</span>{{ entry.analysis.abis|join(", ") if entry.analysis.abis else "—" }}</div>
+      <div class="field"><span class="k">Shipping API level</span>{{ entry.analysis.shipping_api_level if entry.analysis.shipping_api_level is not none else "—" }}</div>
+      <div class="field"><span class="k">Kernel source reference</span>{{ entry.analysis.kernel_source or "—" }}</div>
+      <div class="field"><span class="k">Kernel configs</span>{{ entry.analysis.kernel_configs|join(", ") if entry.analysis.kernel_configs else "—" }}</div>
+      <div class="field"><span class="k">Kernel clang version</span>{{ entry.analysis.kernel_clang_version or "—" }}</div>
+      {% if entry.analysis.kernel_version %}
+      <div class="field"><span class="k">Kernel version</span>{{ entry.analysis.kernel_version }}{% if entry.analysis.kernel_release_name %} ({{ entry.analysis.kernel_release_name }}){% endif %}</div>
+      {% endif %}
+      <div class="field"><span class="k">ROM flavor</span>{{ entry.analysis.rom_flavor or "—" }}</div>
+      <div class="field"><span class="k">Proprietary files listed</span>{{ entry.analysis.proprietary_file_count if entry.analysis.proprietary_file_count is not none else "—" }}</div>
+      <div class="field"><span class="k">Android.bp / Android.mk modules</span>{{ entry.analysis.android_bp_module_count }} / {{ entry.analysis.android_mk_module_count }}</div>
+      <div class="field"><span class="k">Lunch targets</span>{{ entry.analysis.lunch_targets|join(", ") if entry.analysis.lunch_targets else "—" }}</div>
+    </div>
+    {% if entry.analysis.proprietary_path_prefixes %}
+    <p class="muted">Proprietary path prefixes: {{ entry.analysis.proprietary_path_prefixes|join(", ") }}</p>
+    {% endif %}
+    {% if entry.analysis.rom_evidence %}
+    <ul class="plain">
+      {% for item in entry.analysis.rom_evidence %}<li>{{ item }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if entry.analysis.files_fetched %}
+    <p class="muted">Files analyzed: {{ entry.analysis.files_fetched|join(", ") }}</p>
+    {% endif %}
+    {% endif %}
+
+    {% if entry.version %}
+    <h3>Android version detection</h3>
+    <div class="grid">
+      <div class="field"><span class="k">Target Android version</span>
+        {% if entry.version.android_version is not none %}
+          Android {{ entry.version.android_version }}
+          <span class="badge b-{{ entry.version.evidence_level.value }}">{{ entry.version.evidence_level.label }}</span>
+        {% else %}could not determine{% endif %}
+      </div>
+      <div class="field"><span class="k">Latest across branches</span>
+        {% if entry.version.latest_branch_android_version is not none %}Android {{ entry.version.latest_branch_android_version }}{% else %}unknown{% endif %}
+      </div>
+      <div class="field"><span class="k">Last maintained</span>
+        {% if entry.version.last_maintained_version is not none %}Android {{ entry.version.last_maintained_version }}{% if entry.version.last_maintained_at %} ({{ format_date(entry.version.last_maintained_at) }}){% endif %}{% else %}unknown{% endif %}
+      </div>
+      <div class="field"><span class="k">Maintenance status</span>{{ entry.version.status.label }}</div>
+      <div class="field"><span class="k">Outdated</span>{{ "yes" if entry.version.outdated else "no" }}</div>
+    </div>
+    <p>{{ entry.version.status_reason }}</p>
+    {% if entry.version.outdated_reason %}<p>{{ entry.version.outdated_reason }}</p>{% endif %}
+    <p>{{ entry.version.summary }}</p>
+    <details open>
+      <summary>Version evidence</summary>
+      <ul class="plain">
+        {% for evidence in entry.version.evidences %}
+        <li><span class="badge b-{{ evidence.level.value }}">{{ evidence.level.label }}</span>
+          {{ evidence.detail }}{% if evidence.source %} <span class="muted">({{ evidence.source }})</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Branch</th><th>Android Version</th><th>Last Commit</th><th>Subject</th></tr></thead>
+        <tbody>
+          {% for branch in entry.version.branches %}
+          <tr>
+            <td><code>{{ branch.name }}</code>{% if branch.is_default %} <span class="badge b-blue">default</span>{% endif %}</td>
+            <td>{% if branch.android_version %}Android {{ branch.android_version }}{% else %}—{% endif %}</td>
+            <td>{{ format_date(branch.last_commit_at) }}</td>
+            <td>{{ branch.last_commit_subject or "—" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+
+  <h2>Dependency Relationships</h2>
+  <div class="card">
+    {% if report.dependencies %}
+    <p>{{ report.dependencies.summary }}</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Kind</th><th>Status</th><th>Target path</th><th>Repository / match</th><th>Evidence</th></tr></thead>
+        <tbody>
+          {% for dep in report.dependencies.dependencies %}
+          <tr>
+            <td>{{ dep.kind.label }}</td>
+            <td><span class="badge b-{{ dep.status.value }}">{{ dep.status.label }}</span></td>
+            <td><code>{{ dep.target_path or "—" }}</code></td>
+            <td>
+              {% if dep.repository %}<div>repo: <code>{{ dep.repository }}</code></div>{% endif %}
+              {% if dep.matched_repository %}<div>matched: <code>{{ dep.matched_repository.full_name }}</code></div>{% endif %}
+              {% if not dep.matched_repository and dep.suggested_repository %}<div class="muted">suggested: <code>{{ dep.suggested_repository }}</code></div>{% endif %}
+            </td>
+            <td>
+              <ul class="plain">
+                {% for item in dep.evidence %}<li>{{ item }}</li>{% endfor %}
+              </ul>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">No dependency report available.</p>
+    {% endif %}
+  </div>
+
+  <h2>Unresolved Dependencies ({{ report.unresolved_dependencies|length }})</h2>
+  <div class="card">
+    {% if report.unresolved_dependencies %}
+    <ul class="plain">
+      {% for item in report.unresolved_dependencies %}<li>{{ item }}</li>{% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">None.</p>
+    {% endif %}
+  </div>
+
+  <h2>ROM Compatibility</h2>
+  <div class="card">
+    {% if report.roms %}
+    <p>{{ report.roms.summary }}</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>ROM</th><th>Support status</th><th>Official org repos</th><th>Community / unofficial repos</th><th>Detail</th></tr></thead>
+        <tbody>
+          {% for rom in report.roms.roms %}
+          <tr>
+            <td><strong>{{ rom.rom }}</strong></td>
+            <td><span class="badge b-{{ rom.support_status.value }}">{{ rom.support_status.label }}</span></td>
+            <td>{{ rom.official_repositories|join(", ") if rom.official_repositories else "—" }}</td>
+            <td>
+              {% set all_other = rom.community_repositories + rom.unofficial_repositories %}
+              {{ all_other|join(", ") if all_other else "—" }}
+            </td>
+            <td>
+              {{ rom.support_detail }}
+              {% for note in rom.notes %}<div class="muted">Note: {{ note }}</div>{% endfor %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="grid" style="margin-top: 12px;">
+      <div class="field"><span class="k">Community builds ({{ report.roms.community_builds|length }})</span>
+        {{ report.roms.community_builds|join(", ") if report.roms.community_builds else "—" }}</div>
+      <div class="field"><span class="k">Unofficial ports ({{ report.roms.unofficial_ports|length }})</span>
+        {{ report.roms.unofficial_ports|join(", ") if report.roms.unofficial_ports else "—" }}</div>
+      <div class="field"><span class="k">Related source repositories ({{ report.roms.related_code_repositories|length }})</span>
+        {{ report.roms.related_code_repositories[:20]|join(", ") if report.roms.related_code_repositories else "—" }}{% if report.roms.related_code_repositories|length > 20 %} …{% endif %}</div>
+    </div>
+    {% else %}
+    <p class="muted">No ROM research available.</p>
+    {% endif %}
+  </div>
+
+  <h2>Discovered Repositories ({{ report.repositories|length }})</h2>
+  <div class="card">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Repository</th><th>Role</th><th>Classification</th><th>Confidence</th><th>Stars</th><th>Forks</th><th>Updated</th><th>Description</th></tr>
+        </thead>
+        <tbody>
+          {% for repo in report.repositories %}
+          <tr>
+            <td>
+              <a href="{{ repo.html_url }}">{{ repo.full_name }}</a>
+              {% if repo.archived %}<span class="badge b-yellow">archived</span>{% endif %}
+              {% if repo.is_fork %}<span class="badge b-other">fork</span>{% endif %}
+            </td>
+            <td>{{ repo.kind.label }}</td>
+            <td>
+              {% if repo.evaluation %}
+              <span class="badge b-{{ repo.evaluation.classification.value }}">{{ repo.evaluation.classification.short_label }}</span>
+              {% else %}—{% endif %}
+            </td>
+            <td>{{ repo.evaluation.confidence if repo.evaluation else "—" }}</td>
+            <td>{{ repo.stars }}</td>
+            <td>{{ repo.forks }}</td>
+            <td>{{ format_date(repo.updated_at) }}</td>
+            <td>{{ repo.description or "" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <footer>Generated by DroidTree Researcher · Confidence scores are heuristic metadata-based estimates, not guarantees.</footer>
+</main>
+</body>
+</html>

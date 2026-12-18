@@ -819,3 +819,100 @@ def test_roms_invalid_codename_exits_2(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
     result = runner.invoke(app, ["roms", "bad codename!"])
     assert result.exit_code == 2
+
+
+# ------------------------------------------------------------ report & history
+
+
+class _ReportFakeClient(_ManifestFakeClient):
+    commits: list[dict] = []
+
+    def get_commits(self, full_name: str, ref=None, *, per_page: int = 1):
+        return self.commits[:per_page]
+
+
+def test_report_generates_files_and_history(tmp_path, monkeypatch) -> None:
+    import json
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    from droidtree.commands import reporting
+
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(reporting, "GitHubClient", _ReportFakeClient)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "garnet: latest fix")]
+    try:
+        result = runner.invoke(app, ["report", "garnet", "--offline"])
+        assert result.exit_code == 0, result.output
+        reports_dir = tmp_path / "reports"
+        json_path = reports_dir / "garnet_report.json"
+        html_path = reports_dir / "garnet_report.html"
+        txt_path = reports_dir / "garnet_report.txt"
+        assert json_path.exists()
+        assert html_path.exists()
+        assert txt_path.exists()
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        assert data["codename"] == "garnet"
+        assert data["selected_repositories"][0]["repository"]["full_name"] == (
+            "LineageOS/android_device_xiaomi_garnet"
+        )
+        assert "Android 17" in txt_path.read_text(encoding="utf-8")
+        assert "DroidTree Research Report" in html_path.read_text(encoding="utf-8")
+        assert "Research Report" in result.output
+        assert "Saved to history as report #1" in result.output
+
+        listing = runner.invoke(app, ["history"])
+        assert listing.exit_code == 0
+        assert "Research History" in listing.output
+        assert "garnet" in listing.output
+        assert "LineageOS/android_device_xiaomi_garnet" in listing.output
+
+        shown = runner.invoke(app, ["history", "1", "--format", "json"])
+        assert shown.exit_code == 0
+        assert json.loads(shown.output)["codename"] == "garnet"
+
+        missing = runner.invoke(app, ["history", "999"])
+        assert missing.exit_code == 1
+        assert "No saved report with ID 999" in missing.output
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []
+
+
+def test_report_invalid_format_exits_2(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["report", "garnet", "--format", "xml"])
+    assert result.exit_code == 2
+    assert "Unsupported format" in result.output
+
+
+def test_report_no_save_skips_history(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    from droidtree.commands import reporting
+
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(reporting, "GitHubClient", _ReportFakeClient)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "fix")]
+    try:
+        result = runner.invoke(
+            app, ["report", "garnet", "--offline", "--no-save", "--format", "txt"]
+        )
+        assert result.exit_code == 0, result.output
+        assert (tmp_path / "reports" / "garnet_report.txt").exists()
+        assert not (tmp_path / "reports" / "garnet_report.json").exists()
+        assert not (tmp_path / "research.db").exists()
+        listing = runner.invoke(app, ["history"])
+        assert "No saved research history found" in listing.output
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []

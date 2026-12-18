@@ -1,0 +1,135 @@
+DROIDTREE RESEARCHER REPORT
+Codename: {{ report.codename }}
+Generated: {{ format_dt(report.generated_at) }}
+Summary: {{ report.summary }}
+
+== DEVICE ==
+Codename: {{ report.device.codename }}
+Manufacturer: {{ report.device.manufacturer or "unknown" }} ({{ "declared in build files" if not report.device.manufacturer_inferred else "inferred from repository names" }})
+ROM flavor: {{ report.rom_flavor or "unknown" }}
+{% for line in report.device.evidence %}
+- {{ line }}
+{% endfor %}
+
+== COMPATIBILITY ISSUES ({{ report.issues|length }}) ==
+{% if report.issues %}
+{% for issue in report.issues %}
+[{{ issue.severity|upper }}] ({{ issue.category }}) {{ issue.message }}
+{% endfor %}
+{% else %}
+No compatibility issues detected.
+{% endif %}
+
+== SELECTED REPOSITORIES ({{ report.selected_repositories|length }}) ==
+{% for entry in report.selected_repositories %}
+-- {{ entry.role.label }}: {{ entry.repository.full_name }} --
+URL: {{ entry.repository.html_url }}
+Owner: {{ entry.repository.owner }} ({{ entry.repository.owner_type or "type unknown" }})
+Branch: {{ entry.branch or "not determined" }}{% if entry.branch_source %} [source: {{ entry.branch_source }}]{% endif %}
+Dependency status: {{ entry.dependency_status or "—" }}
+Stars: {{ entry.repository.stars }} | Forks: {{ entry.repository.forks }}
+Created: {{ format_date(entry.repository.created_at) }} | Updated: {{ format_date(entry.repository.updated_at) }} | Last push: {{ format_date(entry.repository.pushed_at) }}
+{% if entry.repository.evaluation %}
+Classification: {{ entry.repository.evaluation.classification.label }} | Confidence: {{ entry.repository.evaluation.confidence }}/100
+Why: {{ entry.repository.evaluation.classification_reason }}
+Score factors:
+{% for factor in entry.repository.evaluation.factors %}
+  {{ "%+d"|format(factor.points) }}  {{ factor.label }} — {{ factor.detail }}
+{% endfor %}
+{% endif %}
+{% if entry.evidence %}
+Selection evidence:
+{% for item in entry.evidence %}
+- {{ item }}
+{% endfor %}
+{% endif %}
+{% if entry.analysis %}
+Build analysis:
+  Codename: {{ entry.analysis.codename or "—" }}
+  Manufacturer: {{ entry.analysis.manufacturer or "—" }}
+  Brand: {{ entry.analysis.brand or "—" }}
+  Model: {{ entry.analysis.model or "—" }}
+  Product name: {{ entry.analysis.product_name or "—" }}
+  SoC platform: {{ entry.analysis.soc_platform or "—" }}
+  Target architecture: {{ entry.analysis.target_arch or "—" }}{% if entry.analysis.target_arch_variant %} ({{ entry.analysis.target_arch_variant }}){% endif %}
+  ABIs: {{ entry.analysis.abis|join(", ") if entry.analysis.abis else "—" }}
+  Shipping API level: {{ entry.analysis.shipping_api_level if entry.analysis.shipping_api_level is not none else "—" }}
+  Kernel source reference: {{ entry.analysis.kernel_source or "—" }}
+  Kernel configs: {{ entry.analysis.kernel_configs|join(", ") if entry.analysis.kernel_configs else "—" }}
+  Kernel clang version: {{ entry.analysis.kernel_clang_version or "—" }}
+{% if entry.analysis.kernel_version %}  Kernel version: {{ entry.analysis.kernel_version }}{% if entry.analysis.kernel_release_name %} ({{ entry.analysis.kernel_release_name }}){% endif %}
+{% endif %}
+  ROM flavor: {{ entry.analysis.rom_flavor or "—" }}
+  Proprietary files listed: {{ entry.analysis.proprietary_file_count if entry.analysis.proprietary_file_count is not none else "—" }}
+  Proprietary path prefixes: {{ entry.analysis.proprietary_path_prefixes|join(", ") if entry.analysis.proprietary_path_prefixes else "—" }}
+  Android.bp modules: {{ entry.analysis.android_bp_module_count }} | Android.mk modules: {{ entry.analysis.android_mk_module_count }}
+  Lunch targets: {{ entry.analysis.lunch_targets|join(", ") if entry.analysis.lunch_targets else "—" }}
+  Files analyzed: {{ entry.analysis.files_fetched|join(", ") if entry.analysis.files_fetched else "none" }}
+{% endif %}
+{% if entry.version %}
+Android version detection:
+  Target Android version: {% if entry.version.android_version is not none %}Android {{ entry.version.android_version }} ({{ entry.version.evidence_level.label if entry.version.evidence_level else "level unknown" }}){% else %}could not determine{% endif %}
+  Latest across branches: {% if entry.version.latest_branch_android_version is not none %}Android {{ entry.version.latest_branch_android_version }}{% else %}unknown{% endif %}
+  Last maintained: {% if entry.version.last_maintained_version is not none %}Android {{ entry.version.last_maintained_version }}{% if entry.version.last_maintained_at %} ({{ format_date(entry.version.last_maintained_at) }}){% endif %}{% else %}unknown{% endif %}
+  Maintenance status: {{ entry.version.status.label }} — {{ entry.version.status_reason }}
+  Outdated: {{ "yes" if entry.version.outdated else "no" }}{% if entry.version.outdated_reason %} — {{ entry.version.outdated_reason }}{% endif %}
+  Summary: {{ entry.version.summary }}
+  Evidence:
+{% for evidence in entry.version.evidences %}
+  - [{{ evidence.level.label }}] {{ evidence.level.value }}: {{ evidence.detail }}{% if evidence.source %} ({{ evidence.source }}){% endif %}
+{% endfor %}
+  Branches:
+{% for branch in entry.version.branches %}
+  - {{ branch.name }}{% if branch.is_default %} (default){% endif %} | {% if branch.android_version %}Android {{ branch.android_version }}{% else %}unknown{% endif %} | {{ format_date(branch.last_commit_at) }} | {{ branch.last_commit_subject or "—" }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+
+== DEPENDENCY RELATIONSHIPS ==
+{% if report.dependencies %}
+{{ report.dependencies.summary }}
+{% for dep in report.dependencies.dependencies %}
+- [{{ dep.kind.label }}] [{{ dep.status.label }}] {{ dep.target_path or "—" }}{% if dep.repository %} | repo: {{ dep.repository }}{% endif %}
+  matched: {{ dep.matched_repository.full_name if dep.matched_repository else (dep.suggested_repository or "—") }}
+{% for item in dep.evidence %}  - {{ item }}
+{% endfor %}
+{% endfor %}
+{% else %}
+No dependency report available.
+{% endif %}
+
+== UNRESOLVED DEPENDENCIES ({{ report.unresolved_dependencies|length }}) ==
+{% if report.unresolved_dependencies %}
+{% for item in report.unresolved_dependencies %}
+- {{ item }}
+{% endfor %}
+{% else %}
+None.
+{% endif %}
+
+== ROM COMPATIBILITY ==
+{% if report.roms %}
+{{ report.roms.summary }}
+{% for rom in report.roms.roms %}
+- {{ rom.rom }}: {{ rom.support_status.label }}
+  Detail: {{ rom.support_detail }}
+  Official org repositories: {{ rom.official_repositories|join(", ") if rom.official_repositories else "—" }}
+  Community repositories: {{ rom.community_repositories|join(", ") if rom.community_repositories else "—" }}
+  Unofficial repositories: {{ rom.unofficial_repositories|join(", ") if rom.unofficial_repositories else "—" }}
+{% for note in rom.notes %}
+  Note: {{ note }}
+{% endfor %}
+{% endfor %}
+Community builds: {{ report.roms.community_builds|join(", ") if report.roms.community_builds else "—" }}
+Unofficial ports: {{ report.roms.unofficial_ports|join(", ") if report.roms.unofficial_ports else "—" }}
+Related source repositories: {{ report.roms.related_code_repositories|join(", ") if report.roms.related_code_repositories else "—" }}
+{% else %}
+No ROM research available.
+{% endif %}
+
+== DISCOVERED REPOSITORIES ({{ report.repositories|length }}) ==
+{% for repo in report.repositories %}
+- {{ repo.full_name }} | {{ repo.kind.label }} | {% if repo.evaluation %}{{ repo.evaluation.classification.short_label }}, confidence {{ repo.evaluation.confidence }}{% else %}unrated{% endif %} | {{ repo.stars }} stars | {{ repo.forks }} forks | updated {{ format_date(repo.updated_at) }}{% if repo.archived %} | ARCHIVED{% endif %}{% if repo.is_fork %} | FORK{% endif %}
+{% if repo.description %}  {{ repo.description }}
+{% endif %}
+{% endfor %}

@@ -70,6 +70,10 @@ app = typer.Typer(
 console = Console()
 err_console = Console(stderr=True)
 
+from droidtree.commands.reporting import register as _register_reporting  # noqa: E402
+
+_register_reporting(app)
+
 
 def _version_callback(value: bool) -> None:
     if value:

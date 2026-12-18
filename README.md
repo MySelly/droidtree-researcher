@@ -16,7 +16,7 @@ Under incremental development:
 - [x] Stage 8 — Local manifest generation
 - [x] Stage 9 — Safe repository synchronization
 - [x] Stage 10 — ROM research
-- [ ] Stage 11 — Reports and SQLite history
+- [x] Stage 11 — Reports and SQLite history
 - [ ] Stage 12 — Tests, docs, polish
 
 ## Development
