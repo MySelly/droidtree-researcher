@@ -324,3 +324,107 @@ def test_dependencies_renders_report(tmp_path, monkeypatch) -> None:
     assert "kernel/nothing/sm7325" in result.output
     assert "LineageOS/android_kernel_nothing_sm7325" in result.output
     assert "LineageOS" in result.output  # ROM flavor
+
+
+# ---------------------------------------------------------------- branches command
+
+
+class _BranchesFakeClient:
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def get_repository(self, full_name: str):
+        return {"default_branch": "lineage-24.0"}
+
+    def get_branches(self, full_name: str):
+        return [
+            {"name": "lineage-24.0", "commit": {"sha": "a"}},
+            {"name": "lineage-23.0", "commit": {"sha": "b"}},
+        ]
+
+    def get_commits(self, full_name: str, ref=None, *, per_page: int = 1):
+        return [_commit_item(3 if ref == "lineage-24.0" else 90, "subject for " + str(ref))]
+
+
+def test_branches_renders_table(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "180")
+    monkeypatch.setattr(cli, "GitHubClient", _BranchesFakeClient)
+
+    result = runner.invoke(app, ["branches", "LineageOS/android_device_xiaomi_garnet"])
+    assert result.exit_code == 0
+    assert "Available Branches" in result.output
+    assert "lineage-24.0" in result.output
+    assert "Android 17" in result.output
+
+
+def test_branches_select_persists_choice(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.core.selections import SelectionStore
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "180")
+    monkeypatch.setattr(cli, "GitHubClient", _BranchesFakeClient)
+
+    result = runner.invoke(
+        app,
+        ["branches", "LineageOS/android_device_xiaomi_garnet", "--select", "lineage-23.0"],
+    )
+    assert result.exit_code == 0
+    assert "Selected branch" in result.output
+    store = SelectionStore(tmp_path / "branch_selections.json")
+    assert store.get("LineageOS/android_device_xiaomi_garnet") == "lineage-23.0"
+
+    shown = runner.invoke(app, ["branches", "LineageOS/android_device_xiaomi_garnet"])
+    assert "Saved selection" in shown.output and "lineage-23.0" in shown.output
+
+    cleared = runner.invoke(
+        app, ["branches", "LineageOS/android_device_xiaomi_garnet", "--clear"]
+    )
+    assert cleared.exit_code == 0
+    assert "Cleared saved branch selection" in cleared.output
+    assert store.get("LineageOS/android_device_xiaomi_garnet") is None
+
+
+def test_branches_select_unknown_branch_exits_2(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "GitHubClient", _BranchesFakeClient)
+    result = runner.invoke(
+        app, ["branches", "LineageOS/android_device_xiaomi_garnet", "--select", "nope"]
+    )
+    assert result.exit_code == 2
+    assert "not found" in result.output
+
+
+def test_branches_pick_interactively(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.core.selections import SelectionStore
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "180")
+    monkeypatch.setattr(cli, "GitHubClient", _BranchesFakeClient)
+    # Default branch is listed first; choosing 2 selects lineage-23.0.
+    result = runner.invoke(
+        app,
+        ["branches", "LineageOS/android_device_xiaomi_garnet", "--pick"],
+        input="2\n",
+    )
+    assert result.exit_code == 0
+    store = SelectionStore(tmp_path / "branch_selections.json")
+    assert store.get("LineageOS/android_device_xiaomi_garnet") == "lineage-23.0"
+
+
+def test_branches_invalid_repo_exits_2(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["branches", "invalid"])
+    assert result.exit_code == 2

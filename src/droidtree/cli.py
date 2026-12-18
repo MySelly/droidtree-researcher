@@ -11,6 +11,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from droidtree import __version__
+from droidtree.analyzers.branch_selection import REPO_NAME_RE as BRANCH_REPO_NAME_RE
+from droidtree.analyzers.branch_selection import list_branches
 from droidtree.analyzers.dependency_detection import (
     detect_dependencies,
     self_device_path,
@@ -22,7 +24,9 @@ from droidtree.core.config import Settings
 from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
+from droidtree.core.selections import SelectionStore
 from droidtree.models.analysis import RepositoryAnalysis
+from droidtree.models.branch import BranchListing
 from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
@@ -320,6 +324,156 @@ def _render_analysis(analysis: RepositoryAnalysis) -> None:
             Panel(
                 "\n".join(f"- {escape(note)}" for note in analysis.notes),
                 title="Analysis Notes",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+
+
+@app.command("branches")
+def branches_cmd(
+    repository: str = typer.Argument(
+        ..., help="Repository as owner/name"
+    ),
+    select: str | None = typer.Option(
+        None,
+        "--select",
+        "-s",
+        help="Save BRANCH as the selected branch for this repository.",
+    ),
+    pick: bool = typer.Option(
+        False, "--pick", "-p", help="Interactively choose a branch and save the selection."
+    ),
+    clear: bool = typer.Option(
+        False, "--clear", help="Clear the saved branch selection for this repository."
+    ),
+    limit: int = typer.Option(
+        20, "--limit", "-n", min=1, max=100, help="Maximum branches whose latest commit is fetched."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """List branches with latest commits and save a per-repository branch selection."""
+    if select is not None and pick:
+        err_console.print("[red]Error:[/red] --select and --pick cannot be used together.")
+        raise typer.Exit(2)
+    if not BRANCH_REPO_NAME_RE.fullmatch(repository):
+        err_console.print(
+            f"[red]Error:[/red] Invalid repository name {escape(repository)}: expected owner/name"
+        )
+        raise typer.Exit(2)
+
+    settings = Settings.load()
+    store = SelectionStore(settings.selections_path)
+
+    if clear:
+        if store.clear(repository):
+            console.print(f"Cleared saved branch selection for {escape(repository)}.")
+        else:
+            console.print(f"No saved branch selection for {escape(repository)}.")
+        if select is None and not pick:
+            return
+
+    cache = JsonCache(settings.cache_dir)
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            listing = list_branches(repository, client, limit=limit)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    listing.stored_selection = store.get(repository)
+    chosen: str | None = select
+
+    if pick:
+        _render_branch_listing(listing)
+        answer = typer.prompt(
+            "Select a branch (number or exact name)",
+            default=listing.default_branch or "",
+        ).strip()
+        if answer.isdigit():
+            index = int(answer) - 1
+            if not 0 <= index < len(listing.branches):
+                err_console.print(
+                    f"[red]Error:[/red] Selection {answer} is out of range (1-{len(listing.branches)})."
+                )
+                raise typer.Exit(2)
+            chosen = listing.branches[index].name
+        else:
+            chosen = answer
+
+    if chosen is not None:
+        names = {info.name for info in listing.branches}
+        if chosen not in names:
+            err_console.print(
+                f"[red]Error:[/red] Branch '{escape(chosen)}' not found in {escape(repository)}."
+            )
+            raise typer.Exit(2)
+        store.set(repository, chosen)
+        listing.stored_selection = chosen
+        console.print(
+            f"[green]Selected branch '{escape(chosen)}' for {escape(repository)} (saved).[/green]"
+        )
+
+    _render_branch_listing(listing)
+
+
+def _render_branch_listing(listing: BranchListing) -> None:
+    selection = (
+        f"[green]{escape(listing.stored_selection)}[/green]"
+        if listing.stored_selection
+        else "[dim]none[/dim]"
+    )
+    lines = [
+        f"Repository: [bold]{escape(listing.repository)}[/bold]",
+        f"Default branch: {_fmt_value(listing.default_branch)}",
+        f"Total branches: {listing.total_branches}",
+        f"Saved selection: {selection}",
+    ]
+    console.print(Panel("\n".join(lines), title="Branch Selection", expand=False))
+
+    table = Table(title="Available Branches", title_justify="left")
+    table.add_column("#", justify="right")
+    table.add_column("Branch", no_wrap=True)
+    table.add_column("Android Version", no_wrap=True)
+    table.add_column("Last Commit", no_wrap=True)
+    table.add_column("Last Commit Subject", overflow="fold")
+    for index, info in enumerate(listing.branches, start=1):
+        name = escape(info.name)
+        tags: list[str] = []
+        if info.is_default:
+            tags.append("default")
+        if listing.stored_selection == info.name:
+            tags.append("selected")
+        if tags:
+            name += f" [dim]({', '.join(tags)})[/dim]"
+        version = (
+            f"Android {info.android_version}" if info.android_version else "[dim]—[/dim]"
+        )
+        if info.last_commit_at is not None:
+            last_commit = info.last_commit_at.strftime("%Y-%m-%d")
+        elif info.commit_lookup_skipped:
+            last_commit = f"[dim]{escape(info.commit_lookup_skipped)}[/dim]"
+        else:
+            last_commit = "[dim]—[/dim]"
+        subject = (
+            escape(info.last_commit_subject) if info.last_commit_subject else "[dim]—[/dim]"
+        )
+        table.add_row(str(index), name, version, last_commit, subject)
+    console.print(table)
+
+    if listing.notes:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(note)}" for note in listing.notes),
+                title="Notes",
                 border_style="yellow",
                 title_align="left",
                 expand=False,

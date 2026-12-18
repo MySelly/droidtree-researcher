@@ -55,3 +55,7 @@ class Settings:
     @property
     def manifests_dir(self) -> Path:
         return self.data_dir / "manifests"
+
+    @property
+    def selections_path(self) -> Path:
+        return self.data_dir / "branch_selections.json"
