@@ -11,12 +11,14 @@ from rich.panel import Panel
 from rich.table import Table
 
 from droidtree import __version__
+from droidtree.analyzers.repository_analysis import analyze_repository
 from droidtree.analyzers.version_detection import detect_android_version
 from droidtree.core.cache import JsonCache
 from droidtree.core.config import Settings
 from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
+from droidtree.models.analysis import RepositoryAnalysis
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
 from droidtree.models.version import (
@@ -172,6 +174,146 @@ def versions(
         raise typer.Exit(1) from None
 
     _render_version_report(report)
+
+
+@app.command("analyze")
+def analyze(
+    repository: str = typer.Argument(
+        ..., help="Repository as owner/name (device tree, kernel or vendor repo)"
+    ),
+    branch: str | None = typer.Option(
+        None, "--branch", "-b", help="Branch to analyze (default: repository default branch)."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+    max_branch_lookups: int = typer.Option(
+        10,
+        "--max-branch-lookups",
+        min=1,
+        max=50,
+        help="Maximum branches whose latest commit is fetched (GitHub API budget).",
+    ),
+) -> None:
+    """Analyze build configuration files and Android version support of a repository."""
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            version_report = detect_android_version(
+                repository,
+                client,
+                branch=branch,
+                max_branch_lookups=max_branch_lookups,
+            )
+            analysis = analyze_repository(
+                repository,
+                client,
+                branch=branch,
+                version_report=version_report,
+            )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    _render_version_report(version_report)
+    _render_analysis(analysis)
+
+
+def _fmt_value(value: object | None) -> str:
+    if value is None or value == "" or value == []:
+        return "[dim]—[/dim]"
+    if isinstance(value, list):
+        return escape(", ".join(str(item) for item in value))
+    return escape(str(value))
+
+
+def _render_analysis(analysis: RepositoryAnalysis) -> None:
+    files = f"{len(analysis.files_fetched)} fetched"
+    if analysis.files_fetched:
+        files += f" ({', '.join(analysis.files_fetched)})"
+
+    identity = [
+        f"Repository: [bold]{escape(analysis.repository)}[/bold]",
+        f"Branch: [bold]{escape(analysis.branch)}[/bold]",
+        f"Files analyzed: {escape(files)}",
+        f"Codename: {_fmt_value(analysis.codename)}",
+        f"Manufacturer: {_fmt_value(analysis.manufacturer)}",
+        f"Brand: {_fmt_value(analysis.brand)}",
+        f"Model: {_fmt_value(analysis.model)}",
+        f"Product name: {_fmt_value(analysis.product_name)}",
+        f"Characteristics: {_fmt_value(analysis.characteristics)}",
+        f"Lunch targets: {_fmt_value(analysis.lunch_targets)}",
+    ]
+    console.print(Panel("\n".join(identity), title="Device / Product", expand=False))
+
+    arch = analysis.target_arch
+    if arch and analysis.target_arch_variant:
+        arch_text = f"{escape(arch)} ({escape(analysis.target_arch_variant)})"
+    else:
+        arch_text = _fmt_value(arch)
+
+    platform = [
+        f"SoC platform: {_fmt_value(analysis.soc_platform)}",
+        f"SoC GPU platform: {_fmt_value(analysis.soc_platform_gpu)}",
+        f"Target architecture: {arch_text}",
+        f"Secondary architecture: {_fmt_value(analysis.secondary_arch)}",
+        f"ABIs: {_fmt_value(analysis.abis)}",
+    ]
+    console.print(Panel("\n".join(platform), title="Platform", expand=False))
+
+    kernel = [
+        f"Kernel source reference: {_fmt_value(analysis.kernel_source)}",
+        f"Kernel configs: {_fmt_value(analysis.kernel_configs)}",
+        f"Kernel clang version: {_fmt_value(analysis.kernel_clang_version)}",
+        f"Kernel image name: {_fmt_value(analysis.kernel_image_name)}",
+    ]
+    if analysis.kernel_version:
+        release = (
+            f" ({escape(analysis.kernel_release_name)})" if analysis.kernel_release_name else ""
+        )
+        kernel.append(f"Kernel version (from Makefile): [bold]{escape(analysis.kernel_version)}[/bold]{release}")
+    console.print(Panel("\n".join(kernel), title="Kernel", expand=False))
+
+    rom_lines = [f"ROM flavor: {_fmt_value(analysis.rom_flavor)}"]
+    if analysis.rom_evidence:
+        rom_lines.append("ROM evidence:")
+        rom_lines.extend(f"  - {escape(item)}" for item in analysis.rom_evidence)
+    rom_lines.append(f"Inherited product makefiles: {_fmt_value(analysis.inherit_product)}")
+    rom_lines.append(f"Shipping API level: {_fmt_value(analysis.shipping_api_level)}")
+    rom_lines.append(f"Proprietary files listed: {_fmt_value(analysis.proprietary_file_count)}")
+    rom_lines.append(f"Proprietary path prefixes: {_fmt_value(analysis.proprietary_path_prefixes)}")
+    console.print(Panel("\n".join(rom_lines), title="ROM / Vendor", expand=False))
+
+    def _module_summary(count: int, names: list[str]) -> str:
+        if count == 0 and not names:
+            return "[dim]—[/dim]"
+        shown = ", ".join(escape(name) for name in names[:15])
+        suffix = f" (+{count - 15} more)" if count > 15 else ""
+        return f"{count}: {shown}{suffix}"
+
+    modules = [
+        f"Android.bp modules: {_module_summary(analysis.android_bp_module_count, analysis.android_bp_modules)}",
+        f"Soong namespace declared: {'yes' if analysis.soong_namespace else 'no'}",
+        f"Android.mk modules: {_module_summary(analysis.android_mk_module_count, analysis.android_mk_modules)}",
+    ]
+    console.print(Panel("\n".join(modules), title="Modules", expand=False))
+
+    if analysis.notes:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(note)}" for note in analysis.notes),
+                title="Analysis Notes",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
 
 
 def _render_version_report(report: VersionReport) -> None:

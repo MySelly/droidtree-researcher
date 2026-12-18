@@ -223,3 +223,48 @@ def test_versions_github_error_exits_1(tmp_path, monkeypatch) -> None:
     result = runner.invoke(app, ["versions", "o/r"])
     assert result.exit_code == 1
     assert "GitHub error" in result.output
+
+
+# ---------------------------------------------------------------- analyze command
+
+
+def test_analyze_renders_device_tree_profile(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _FakeVersionGitHubClient)
+    _FakeVersionGitHubClient.repo = {"default_branch": "lineage-22.2", "pushed_at": None}
+    _FakeVersionGitHubClient.branches = [
+        {"name": "lineage-22.2", "commit": {"sha": "abcdef"}},
+    ]
+    _FakeVersionGitHubClient.commits = {
+        "lineage-22.2": [_commit_item(5, "fix camera")],
+    }
+    _FakeVersionGitHubClient.files = {
+        "AndroidProducts.mk": "PRODUCT_MAKEFILES := $(LOCAL_DIR)/lineage_Spacewar.mk\n",
+        "BoardConfig.mk": (
+            "TARGET_ARCH := arm64\n"
+            "TARGET_BOARD_PLATFORM := lahaina\n"
+            "TARGET_KERNEL_SOURCE := kernel/nothing/sm7325\n"
+        ),
+        "lineage_Spacewar.mk": (
+            '$(call inherit-product, vendor/lineage/config/common_full_phone.mk)\n'
+            'PRODUCT_NAME := lineage_Spacewar\n'
+            'PRODUCT_DEVICE := Spacewar\n'
+            'PRODUCT_MANUFACTURER := Nothing\n'
+            'BuildFingerprint="Nothing/Spacewar/Spacewar:15/ID/INC:user/release-keys"\n'
+        ),
+        "device.mk": "PRODUCT_SHIPPING_API_LEVEL := 31\n",
+    }
+
+    result = runner.invoke(
+        app, ["analyze", "LineageOS/android_device_nothing_Spacewar"]
+    )
+    assert result.exit_code == 0
+    assert "Device / Product" in result.output
+    assert "lahaina" in result.output
+    assert "arm64" in result.output
+    assert "kernel/nothing/sm7325" in result.output
+    assert "LineageOS" in result.output
+    assert "Android 15" in result.output

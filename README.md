@@ -10,7 +10,7 @@ Under incremental development:
 - [x] Stage 2 — GitHub repository discovery
 - [x] Stage 3 — Repository evaluation and scoring
 - [x] Stage 4 — Android version detection
-- [ ] Stage 5 — Device tree / kernel / vendor analysis
+- [x] Stage 5 — Device tree / kernel / vendor analysis
 - [ ] Stage 6 — Dependency relationship detection
 - [ ] Stage 7 — Branch selection
 - [ ] Stage 8 — Local manifest generation
