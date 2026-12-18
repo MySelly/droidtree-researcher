@@ -29,7 +29,11 @@ from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
 from droidtree.models.manifest import ManifestWriteStatus
-from droidtree.ui.menuconfig import MenuConfigState
+from droidtree.ui.menuconfig import (
+    MenuConfigState,
+    SavedConfig,
+    WelcomeState,
+)
 
 console = Console()
 err_console = Console(stderr=True)
@@ -49,50 +53,47 @@ def _is_interactive() -> bool:
         return False
 
 
-def _run_menuconfig_ui(state: MenuConfigState) -> None:
+def _run_menuconfig_ui(state) -> None:
     from droidtree.ui.curses_app import run_curses_ui
 
     run_curses_ui(state)
 
 
-def menuconfig_cmd(
-    codename: str = typer.Argument(..., help="Device codename, e.g. garnet"),
-    config_file: Path | None = typer.Option(
-        None,
-        "--config",
-        "-c",
-        help="Configuration file to load/save (default: <data-dir>/configs/<codename>.config.json).",
-    ),
-    device_tree: str | None = typer.Option(
-        None,
-        "--device-tree",
-        "-d",
-        help="Device tree repository to start from (default: auto-select).",
-    ),
-    limit: int = typer.Option(
-        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
-    ),
-    refresh: bool = typer.Option(
-        False, "--refresh", help="Ignore cached GitHub responses and refetch."
-    ),
-) -> None:
-    """Open a kernel-style menuconfig UI to configure repositories and branches."""
-    try:
-        clean = normalize_codename(codename)
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
-        raise typer.Exit(2) from None
-
-    if not _is_interactive():
-        err_console.print(
-            "[red]Error:[/red] menuconfig requires an interactive terminal (TTY). "
-            "Run it directly in a terminal, or use the non-interactive commands."
+def _discover_saved_configs(
+    settings: Settings, extra_config: Path | None = None
+) -> list[SavedConfig]:
+    """Find saved menuconfig configuration files for the start screen."""
+    candidates: list[Path] = []
+    configs_dir = settings.data_dir / "configs"
+    if configs_dir.is_dir():
+        candidates.extend(sorted(configs_dir.glob("*.config.json")))
+    if extra_config is not None and extra_config.exists() and extra_config not in candidates:
+        candidates.append(extra_config)
+    found: dict[str, SavedConfig] = {}
+    for path in candidates:
+        try:
+            config = load_device_config(path)
+        except ValueError:
+            continue
+        found[config.codename.lower()] = SavedConfig(
+            codename=config.codename,
+            device_tree=config.device_tree,
+            branch=config.device_tree_branch,
+            path=str(path),
         )
-        raise typer.Exit(1)
+    return sorted(found.values(), key=lambda item: item.codename.lower())
 
+
+def _run_config_session(
+    clean: str,
+    cfg_path: Path,
+    device_tree: str | None,
+    limit: int,
+    refresh: bool,
+) -> None:
+    """Open the configuration screen for one codename and run it to completion."""
     settings = Settings.load()
     cache = JsonCache(settings.cache_dir)
-    cfg_path = config_file or default_config_path(settings, clean)
 
     existing = None
     if cfg_path.exists():
@@ -202,3 +203,63 @@ def menuconfig_cmd(
     else:
         console.print("[dim]menuconfig closed without saving a configuration.[/dim]")
 
+
+def menuconfig_cmd(
+    codename: str | None = typer.Argument(
+        None,
+        help="Device codename. Omit to start at the help/start screen and choose from there.",
+    ),
+    config_file: Path | None = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Configuration file to load/save (default: <data-dir>/configs/<codename>.config.json).",
+    ),
+    device_tree: str | None = typer.Option(
+        None,
+        "--device-tree",
+        "-d",
+        help="Device tree repository to start from (default: auto-select).",
+    ),
+    limit: int = typer.Option(
+        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """Open a kernel-style menuconfig UI to configure repositories and branches."""
+    if not _is_interactive():
+        err_console.print(
+            "[red]Error:[/red] menuconfig requires an interactive terminal (TTY). "
+            "Run it directly in a terminal, or use the non-interactive commands."
+        )
+        raise typer.Exit(1)
+
+    if codename is not None:
+        try:
+            clean = normalize_codename(codename)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise typer.Exit(2) from None
+        settings = Settings.load()
+        cfg_path = config_file or default_config_path(settings, clean)
+        _run_config_session(clean, cfg_path, device_tree, limit, refresh)
+        return
+
+    # No codename: start at the help/start screen and select from there.
+    settings = Settings.load()
+    saved = _discover_saved_configs(settings, config_file)
+    welcome = WelcomeState(saved_configs=saved)
+    _run_menuconfig_ui(welcome)
+    if welcome.chosen is None:
+        console.print("[dim]menuconfig closed.[/dim]")
+        return
+    chosen_codename, chosen_path = welcome.chosen
+    if chosen_path:
+        cfg_path = Path(chosen_path)
+    elif config_file is not None:
+        cfg_path = config_file
+    else:
+        cfg_path = default_config_path(settings, chosen_codename)
+    _run_config_session(chosen_codename, cfg_path, device_tree, limit, refresh)

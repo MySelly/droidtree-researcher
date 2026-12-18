@@ -61,7 +61,10 @@ droidtree branches LineageOS/android_device_xiaomi_garnet --select lineage-24.0
 # 6. Detect kernel/vendor/hardware dependencies and match discovered repos
 droidtree dependencies LineageOS/android_device_xiaomi_garnet
 
-# 6b. Or configure interactively in a menuconfig-style terminal UI
+# 6b. Or configure interactively in a menuconfig-style terminal UI.
+#     With no codename it opens a start/help screen where you can pick a saved
+#     configuration or enter a new device codename.
+droidtree menuconfig
 droidtree menuconfig garnet --device-tree LineageOS/android_device_xiaomi_garnet
 droidtree manifest garnet --config ~/.droidtree/configs/garnet.config.json
 
@@ -98,7 +101,7 @@ droidtree history 1 --format html --output /tmp/report.html
 | `droidtree dependencies <owner/name>` | Parse `*.dependencies`, kernel source paths, `inherit-product` paths and GitHub URLs; match against discovery results. Options: `--branch`, `--codename`, `--no-search`, `--refresh`. |
 | `droidtree manifest <codename>` | Build and validate `local_manifest.xml`. Options: `--config PATH`, `--device-tree`, `--branch owner/name=branch`, `--project path=owner/name`, `--exclude path`, `--output`, `--print`, `--force`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree sync <codename>` | Inspect an Android Repo workspace, install the local manifest with approval, and run `repo sync`. Options: `--workspace`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--yes`, `--dry-run`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
-| `droidtree menuconfig <codename>` | Kernel-style interactive TUI (`curses`) to configure the device tree, dependency repositories and branches, then save a `.config`-like JSON and generate the local manifest. Options: `--config`, `--device-tree`, `--limit`, `--refresh`. |
+| `droidtree menuconfig [codename]` | Kernel-style interactive TUI (`curses`) to configure the device tree, dependency repositories and branches, then save a `.config`-like JSON and generate the local manifest. Omit `<codename>` to start at a help/start screen listing saved configs and an "Enter a device codename…" option. Options: `--config`, `--device-tree`, `--limit`, `--refresh`. |
 | `droidtree roms <codename>` | Research ROM support and classify community builds, unofficial ports and related source repos. Options: `--limit`, `--offline`, `--refresh`. |
 | `droidtree report <codename>` | Generate JSON/HTML/TXT reports and save to SQLite. Options: `--device-tree`, `--branch`, `--format json,html,txt,all`, `--output-dir`, `--offline`, `--save/--no-save`, `--limit`, `--refresh`. |
 | `droidtree history [ID]` | List saved reports, or show one by ID. Options: `--codename`, `--limit`, `--format json/txt/html`, `--output PATH`. |
@@ -162,7 +165,13 @@ A repository in an official ROM GitHub organisation is reported as an **indicato
 
 ## Menuconfig (Interactive Configuration)
 
-`droidtree menuconfig <codename>` opens a kernel-style terminal configuration screen (stdlib `curses`, no extra dependency). It requires an interactive TTY.
+`droidtree menuconfig` with no codename opens at a **help/start screen** (stdlib `curses`, no extra dependency). From there you can:
+
+- open any saved configuration in `~/.droidtree/configs/*.config.json`,
+- choose **Enter a device codename…** and type a codename (validation matches `normalize_codename`; letters, digits, `.`, `_`, `-`), which starts discovery and opens the configuration screen,
+- open **Help** (`?`/`h` also works) or **Quit** (`q`).
+
+`droidtree menuconfig <codename>` skips the start screen and loads/generates that device's configuration directly. Both forms require an interactive TTY.
 
 ```
  .config - DroidTree Configuration (garnet) *  —  Main Menu
@@ -261,7 +270,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (286 tests, no network needed)
+tests/                           # pytest suite (319 tests, no network needed)
 ```
 
 ## Development

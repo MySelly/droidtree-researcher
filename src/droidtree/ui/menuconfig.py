@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
+from droidtree.core.discovery import normalize_codename
 from droidtree.models.dependency import DependencyKind
 from droidtree.models.menuconfig import (
     BranchChoice,
@@ -164,6 +165,7 @@ class MenuConfigState:
         self.dialog: Dialog | None = None
         self.status_message = ""
         self.exit_requested = False
+        self.intro_lines: list[str] = []
 
     # ---------------------------------------------------------------- deriving
 
@@ -704,6 +706,196 @@ class MenuConfigState:
                     self.exit_requested = True
 
 
+@dataclass
+class SavedConfig:
+    """A saved configuration discoverable from the start screen."""
+
+    codename: str
+    device_tree: str
+    branch: str | None = None
+    path: str = ""
+
+
+class WelcomeState:
+    """Start/help screen shown when ``droidtree menuconfig`` has no codename.
+
+    Implements the same small interface as :class:`MenuConfigState` so the
+    renderer and curses loop work with both.
+    """
+
+    def __init__(self, saved_configs: list[SavedConfig] | None = None) -> None:
+        self.saved_configs = list(saved_configs or [])
+        self.codename = "setup"
+        self.config_path = ""
+        self.dirty = False
+        self.dialog: Dialog | None = None
+        self.status_message = ""
+        self.exit_requested = False
+        self.chosen: tuple[str, str | None] | None = None  # (codename, config_path)
+        self._input_buffer = ""
+        self.intro_lines = [
+            "DroidTree menuconfig configures repositories and branches for a device codename.",
+            "Pick a saved configuration below, or enter a new codename to discover repositories.",
+        ]
+        self.view_stack = [ViewState(ViewName.ROOT)]
+
+    def breadcrumb(self) -> str:
+        return "Start / Help"
+
+    def legend(self) -> str:
+        return LEGEND
+
+    def current_index(self) -> int:
+        entries = self.entries()
+        if not entries:
+            return 0
+        view = self.view_stack[-1]
+        view.index = max(0, min(view.index, len(entries) - 1))
+        return view.index
+
+    def entries(self) -> list[Entry]:
+        entries: list[Entry] = []
+        for index, saved in enumerate(self.saved_configs):
+            branch = saved.branch or "unknown branch"
+            entries.append(
+                Entry(
+                    f"saved:{index}",
+                    f"{saved.codename}  —  {saved.device_tree} @ {branch}",
+                    help=f"Open saved configuration {saved.path or saved.codename}.",
+                )
+            )
+        entries.append(
+            Entry(
+                "new",
+                "Enter a device codename…  --->",
+                help="Type a codename (for example: garnet) to discover and configure repositories.",
+            )
+        )
+        entries.append(
+            Entry(
+                "help",
+                "Help  --->",
+                help="Show usage instructions and key bindings.",
+            )
+        )
+        entries.append(Entry("quit", "Quit", help="Leave menuconfig."))
+        return entries
+
+    def current_entry(self) -> Entry | None:
+        entries = self.entries()
+        if not entries:
+            return None
+        return entries[self.current_index()]
+
+    def current_help(self) -> str:
+        if self.dialog is not None:
+            if self.dialog.kind == "input":
+                return "Type letters, digits, '.', '_' or '-'; Enter confirms, Esc cancels."
+            return "Press Enter (or Esc) to close this dialog."
+        entry = self.current_entry()
+        if entry is not None and entry.help:
+            return entry.help
+        return LEGEND
+
+    def handle_key(self, key: str) -> None:
+        if self.exit_requested:
+            return
+        if self.dialog is not None:
+            self._handle_dialog_key(key)
+            return
+        self.status_message = ""
+        entries = self.entries()
+        view = self.view_stack[-1]
+        if key in ("UP", "k"):
+            if entries:
+                view.index = max(0, min(view.index, len(entries) - 1) - 1)
+            return
+        if key in ("DOWN", "j"):
+            if entries:
+                view.index = min(len(entries) - 1, max(0, view.index) + 1)
+            return
+        if key in ("QUIT", "q", "ESC", "LEFT", "BACKSPACE"):
+            self.exit_requested = True
+            return
+        if key in ("HELP", "?", "h"):
+            self.dialog = Dialog(
+                "Help",
+                [
+                    "menuconfig helps you build a per-device configuration file:",
+                    "choose the device tree, include/exclude dependency repositories,",
+                    "pick a branch and repository for each project, then save or",
+                    "generate a local manifest.",
+                    "",
+                    "Inside the config screen: Space toggles [x], Enter opens a submenu,",
+                    "Esc goes back, ? shows help, s saves, q quits.",
+                ],
+                options=["OK"],
+                kind="message",
+            )
+            return
+        if key in ("ENTER", "RIGHT"):
+            entry = entries[self.current_index()]
+            if entry.key.startswith("saved:"):
+                index = int(entry.key.split(":", 1)[1])
+                saved = self.saved_configs[index]
+                self.chosen = (saved.codename, saved.path or None)
+                self.exit_requested = True
+            elif entry.key == "new":
+                self._input_buffer = ""
+                self.dialog = Dialog(
+                    "Device Codename",
+                    self._input_lines(),
+                    options=["OK", "Cancel"],
+                    kind="input",
+                )
+            elif entry.key == "help":
+                self.handle_key("HELP")
+            elif entry.key == "quit":
+                self.exit_requested = True
+
+    def _input_lines(self) -> list[str]:
+        return [
+            "Enter the device codename (for example: garnet)",
+            f"> {self._input_buffer}_",
+        ]
+
+    def _refresh_input_dialog(self) -> None:
+        if self.dialog is not None and self.dialog.kind == "input":
+            self.dialog.lines = self._input_lines()
+
+    def _handle_dialog_key(self, key: str) -> None:
+        dialog = self.dialog
+        if dialog is None:
+            return
+        if dialog.kind == "input":
+            if key == "ESC":
+                self.dialog = None
+                return
+            if key == "BACKSPACE":
+                self._input_buffer = self._input_buffer[:-1]
+                self._refresh_input_dialog()
+                return
+            if key == "ENTER":
+                try:
+                    clean = normalize_codename(self._input_buffer)
+                except ValueError as exc:
+                    self.dialog.lines = [str(exc), f"> {self._input_buffer}_"]
+                    return
+                self.dialog = None
+                self.chosen = (clean, None)
+                self.exit_requested = True
+                return
+            if key.startswith("CHAR:"):
+                char = key[5:]
+                if char and char in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-":
+                    self._input_buffer += char
+                    self._refresh_input_dialog()
+                return
+            return
+        if key in ("ESC", "ENTER", "SPACE"):
+            self.dialog = None
+
+
 # -------------------------------------------------------------------- renderer
 
 
@@ -757,7 +949,7 @@ def _dialog_content(dialog: Dialog, width: int, rows: int) -> tuple[list[str], i
     return [_fit(line, width) for line in content], highlight
 
 
-def render_screen(state: MenuConfigState, width: int = 80, height: int = 24) -> RenderedScreen:
+def render_screen(state: MenuConfigState | WelcomeState, width: int = 80, height: int = 24) -> RenderedScreen:
     """Render the current state into plain text lines for the terminal."""
     width = max(40, width)
     height = max(10, height)
@@ -778,29 +970,42 @@ def render_screen(state: MenuConfigState, width: int = 80, height: int = 24) -> 
     else:
         entries = state.entries()
         selected = state.current_index()
-        if not entries:
-            content = ["   (no entries)"]
-        else:
-            if len(entries) > content_rows:
-                start = max(
-                    0, min(selected - content_rows // 2, len(entries) - content_rows)
-                )
+        intro: list[str] = []
+        for intro_text in getattr(state, "intro_lines", []):
+            wrapped = textwrap.wrap(intro_text, width=max(10, width - 2)) or [""]
+            intro.extend(" " + line for line in wrapped)
+        if intro:
+            intro.append("")
+        if len(intro) >= content_rows:
+            intro = intro[:content_rows]
+        available_rows = content_rows - len(intro)
+        content = list(intro)
+        if available_rows > 0:
+            if not entries:
+                entry_lines = ["   (no entries)"]
             else:
-                start = 0
-            visible = entries[start : start + content_rows]
-            content = []
-            for offset, entry in enumerate(visible):
-                index = start + offset
-                cursor = " > " if index == selected else "   "
-                line = cursor + entry.label
-                if len(visible) < len(entries):
-                    if offset == 0 and start > 0:
-                        line += "  ▲"
-                    if offset == len(visible) - 1 and start + content_rows < len(entries):
-                        line += "  ▼"
-                content.append(_fit(line, width))
-                if index == selected:
-                    highlight = 2 + offset
+                if len(entries) > available_rows:
+                    start = max(
+                        0,
+                        min(selected - available_rows // 2, len(entries) - available_rows),
+                    )
+                else:
+                    start = 0
+                visible = entries[start : start + available_rows]
+                entry_lines = []
+                for offset, entry in enumerate(visible):
+                    index = start + offset
+                    cursor = " > " if index == selected else "   "
+                    line = cursor + entry.label
+                    if len(visible) < len(entries):
+                        if offset == 0 and start > 0:
+                            line += "  ▲"
+                        if offset == len(visible) - 1 and start + available_rows < len(entries):
+                            line += "  ▼"
+                    entry_lines.append(_fit(line, width))
+                    if index == selected:
+                        highlight = 2 + len(intro) + offset
+            content.extend(entry_lines)
         content += [""] * max(0, content_rows - len(content))
         lines.extend(content[:content_rows])
 

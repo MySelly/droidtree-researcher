@@ -588,4 +588,132 @@ def test_map_key_tokens() -> None:
     assert map_key(ord("q")) == "QUIT"
     assert map_key(ord("s")) == "SAVE"
     assert map_key(ord("?")) == "HELP"
-    assert map_key(ord("z")) is None
+    assert map_key(ord("z")) == "CHAR:z"
+
+
+# ------------------------------------------------------------- welcome screen
+
+
+def test_welcome_screen_renders_help_and_choices() -> None:
+    from droidtree.ui.menuconfig import SavedConfig, WelcomeState
+
+    welcome = WelcomeState(
+        saved_configs=[
+            SavedConfig(
+                codename="garnet",
+                device_tree="LineageOS/android_device_xiaomi_garnet",
+                branch="lineage-24.0",
+                path="/tmp/garnet.config.json",
+            )
+        ]
+    )
+    screen = render_screen(welcome, width=100, height=24)
+    text = "\n".join(screen.lines)
+    assert ".config - DroidTree Configuration (setup)  —  Start / Help" in text
+    assert "DroidTree menuconfig configures repositories and branches" in text
+    assert "garnet  —  LineageOS/android_device_xiaomi_garnet @ lineage-24.0" in text
+    assert "Enter a device codename" in text
+    assert "Help  --->" in text
+    assert "Quit" in text
+    assert screen.highlight is not None
+    assert screen.lines[screen.highlight].startswith(" > ")
+
+
+def test_welcome_select_saved_config() -> None:
+    from droidtree.ui.menuconfig import SavedConfig, WelcomeState
+
+    welcome = WelcomeState(
+        saved_configs=[
+            SavedConfig(
+                codename="garnet",
+                device_tree="LineageOS/android_device_xiaomi_garnet",
+                branch="lineage-24.0",
+                path="/tmp/garnet.config.json",
+            )
+        ]
+    )
+    welcome.handle_key("ENTER")
+    assert welcome.exit_requested is True
+    assert welcome.chosen == ("garnet", "/tmp/garnet.config.json")
+
+
+def test_welcome_typing_new_codename_with_q_characters() -> None:
+    from droidtree.ui.menuconfig import WelcomeState
+
+    welcome = WelcomeState()
+    # Select "Enter a device codename..." (first entry when no saved configs).
+    assert welcome.entries()[0].key == "new"
+    welcome.handle_key("ENTER")
+    assert welcome.dialog is not None and welcome.dialog.kind == "input"
+
+    state = render_screen(welcome, width=90, height=24)
+    assert "Device Codename" in "\n".join(state.lines)
+
+    for char in "qcyx":
+        welcome.handle_key(f"CHAR:{char}")
+    welcome.handle_key("BACKSPACE")  # remove x -> "qcy"
+    for char in "garnet":  # q and s/h/k letters must be typeable, not shortcuts
+        welcome.handle_key(f"CHAR:{char}")
+    welcome.handle_key("CHAR: ")  # invalid character ignored
+    welcome.handle_key("CHAR:!")
+    assert welcome.dialog.lines[-1] == "> qcygarnet_"
+
+    welcome.handle_key("ENTER")
+    assert welcome.dialog is None
+    assert welcome.exit_requested is True
+    assert welcome.chosen == ("qcygarnet", None)
+
+
+def test_welcome_empty_codename_shows_error_and_esc_cancels() -> None:
+    from droidtree.ui.menuconfig import WelcomeState
+
+    welcome = WelcomeState()
+    welcome.handle_key("ENTER")  # new
+    welcome.handle_key("ENTER")  # empty buffer
+    assert welcome.dialog is not None
+    assert "Invalid codename" in welcome.dialog.lines[0]
+    assert not welcome.exit_requested
+    welcome.handle_key("ESC")
+    assert welcome.dialog is None
+    assert welcome.chosen is None
+
+
+def test_welcome_help_entry_quit_and_dialog() -> None:
+    from droidtree.ui.menuconfig import WelcomeState
+
+    welcome = WelcomeState()
+    # Help entry opens the help dialog.
+    index = next(i for i, e in enumerate(welcome.entries()) if e.key == "help")
+    welcome.view_stack[-1].index = index
+    welcome.handle_key("ENTER")
+    assert welcome.dialog is not None and welcome.dialog.title == "Help"
+    welcome.handle_key("ENTER")
+    assert welcome.dialog is None
+    # Help key also works.
+    welcome.handle_key("HELP")
+    assert welcome.dialog is not None
+    welcome.handle_key("ESC")
+    assert welcome.dialog is None
+    # Quit exits without a selection.
+    index = next(i for i, e in enumerate(welcome.entries()) if e.key == "quit")
+    welcome.view_stack[-1].index = index
+    welcome.handle_key("ENTER")
+    assert welcome.exit_requested is True
+    assert welcome.chosen is None
+
+    other = WelcomeState()
+    other.handle_key("QUIT")
+    assert other.exit_requested is True
+
+
+def test_map_key_text_input_mode() -> None:
+    from droidtree.ui.curses_app import map_key
+
+    assert map_key(ord("q"), text_input=True) == "CHAR:q"
+    assert map_key(ord("k"), text_input=True) == "CHAR:k"
+    assert map_key(ord("s"), text_input=True) == "CHAR:s"
+    assert map_key(10, text_input=True) == "ENTER"
+    assert map_key(27, text_input=True) == "ESC"
+    assert map_key(127, text_input=True) == "BACKSPACE"
+    assert map_key(ord(" "), text_input=True) == "CHAR: "
+    assert map_key(ord("q")) == "QUIT"

@@ -1116,3 +1116,138 @@ def test_sync_dry_run_uses_menuconfig_file(tmp_path, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     assert "lineage-23.0" in result.output
     assert calls == []
+
+
+# ------------------------------------------------- menuconfig start screen
+
+
+def test_menuconfig_start_screen_typed_codename(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.commands import menuconfig as mc
+    from droidtree.ui.menuconfig import MenuConfigState, WelcomeState
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "_is_interactive", lambda: True)
+    seen = []
+
+    def fake_ui(state):
+        seen.append(state)
+        if isinstance(state, WelcomeState):
+            index = next(i for i, e in enumerate(state.entries()) if e.key == "new")
+            state.view_stack[-1].index = index
+            state.handle_key("ENTER")
+            for char in "garnet":
+                state.handle_key(f"CHAR:{char}")
+            state.handle_key("ENTER")
+            assert state.chosen == ("garnet", None)
+            assert state.exit_requested is True
+        else:
+            entries = state.entries()
+            index = next(i for i, e in enumerate(entries) if e.key == "generate")
+            state.view_stack[-1].index = index
+            state.handle_key("ENTER")
+            state.exit_requested = True
+
+    monkeypatch.setattr(mc, "_run_menuconfig_ui", fake_ui)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "fix")]
+    try:
+        result = runner.invoke(app, ["menuconfig"])
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []
+
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 2
+    assert isinstance(seen[0], WelcomeState)
+    assert isinstance(seen[1], MenuConfigState)
+    assert seen[1].codename == "garnet"
+    assert (tmp_path / "configs" / "garnet.config.json").exists()
+    assert (tmp_path / "manifests" / "garnet_local_manifest.xml").exists()
+    assert "menuconfig closed" in result.output
+
+
+def test_menuconfig_start_screen_saved_config_entry(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.commands import menuconfig as mc
+    from droidtree.core.device_config import save_device_config
+    from droidtree.models.menuconfig import ConfigProject, DeviceConfig
+    from droidtree.ui.menuconfig import MenuConfigState, WelcomeState
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "_is_interactive", lambda: True)
+
+    cfg_path = tmp_path / "configs" / "garnet.config.json"
+    save_device_config(
+        DeviceConfig(
+            codename="garnet",
+            device_tree="LineageOS/android_device_xiaomi_garnet",
+            device_tree_branch="lineage-24.0",
+            projects=[
+                ConfigProject(
+                    path="kernel/xiaomi/sm7435",
+                    repository="LineageOS/android_kernel_xiaomi_sm7435",
+                    branch="lineage-24.0",
+                    kind=DependencyKind.KERNEL,
+                )
+            ],
+        ),
+        cfg_path,
+    )
+    seen = []
+
+    def fake_ui(state):
+        seen.append(state)
+        if isinstance(state, WelcomeState):
+            assert any(e.key == "saved:0" for e in state.entries())
+            assert any("garnet" in e.label for e in state.entries())
+            state.handle_key("ENTER")  # first entry is the saved config
+            assert state.chosen == ("garnet", str(cfg_path))
+        else:
+            state.handle_key("QUIT")  # clean state exits immediately
+
+    monkeypatch.setattr(mc, "_run_menuconfig_ui", fake_ui)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "fix")]
+    try:
+        result = runner.invoke(app, ["menuconfig"])
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []
+
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 2
+    assert isinstance(seen[0], WelcomeState)
+    assert isinstance(seen[1], MenuConfigState)
+    assert seen[1].codename == "garnet"
+
+
+def test_menuconfig_start_screen_quit(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.commands import menuconfig as mc
+    from droidtree.ui.menuconfig import WelcomeState
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "_is_interactive", lambda: True)
+    seen = []
+
+    def fake_ui(state):
+        seen.append(state)
+        state.handle_key("QUIT")
+
+    monkeypatch.setattr(mc, "_run_menuconfig_ui", fake_ui)
+    result = runner.invoke(app, ["menuconfig"])
+    assert result.exit_code == 0
+    assert len(seen) == 1 and isinstance(seen[0], WelcomeState)
+    assert "menuconfig closed" in result.output
