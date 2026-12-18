@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -43,13 +42,9 @@ from droidtree.core.sync import (
     prepare_sync,
     write_local_manifest,
 )
-from droidtree.models.analysis import RepositoryAnalysis
-from droidtree.models.branch import BranchListing
-from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.manifest import ManifestWriteStatus
-from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
+from droidtree.models.repository import Repository
 from droidtree.reports.console import (
-    fmt_value,
     render_analysis,
     render_branch_listing,
     render_dependency_report,

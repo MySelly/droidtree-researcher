@@ -634,7 +634,6 @@ def test_manifest_project_override_and_exclude(tmp_path, monkeypatch) -> None:
 
 
 def _sync_setup(tmp_path, monkeypatch):
-    import shutil
     from droidtree import cli
 
     home = tmp_path / "home"
@@ -656,7 +655,6 @@ def _sync_setup(tmp_path, monkeypatch):
 
 
 def test_sync_requires_repo_workspace(tmp_path, monkeypatch) -> None:
-    from droidtree import cli
 
     monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("COLUMNS", "200")
@@ -916,3 +914,21 @@ def test_report_no_save_skips_history(tmp_path, monkeypatch) -> None:
         _ManifestFakeClient.files = {}
         _ManifestFakeClient.branches = {}
         _ReportFakeClient.commits = []
+
+
+def test_help_lists_all_commands() -> None:
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    for command in (
+        "search",
+        "versions",
+        "analyze",
+        "branches",
+        "dependencies",
+        "manifest",
+        "sync",
+        "roms",
+        "report",
+        "history",
+    ):
+        assert command in result.output

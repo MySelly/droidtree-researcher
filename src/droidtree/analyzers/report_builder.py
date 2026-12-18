@@ -27,7 +27,6 @@ from droidtree.models.report import (
 from droidtree.models.repository import (
     DeviceInfo,
     DiscoveryResult,
-    RepoKind,
     Repository,
 )
 from droidtree.models.rom import RomSupportStatus
@@ -67,20 +66,17 @@ def build_research_report(
             )
         )
 
-    try:
-        plan = build_manifest_plan(
-            code,
-            client,
-            discovery,
-            device_tree=device_tree,
-            branch_overrides=branch_overrides,
-            selections=selections,
-            project_overrides=project_overrides,
-            exclude_paths=exclude_paths,
-            verify_branches=False,
-        )
-    except (ValueError, GitHubError) as exc:
-        raise ValueError(str(exc)) from exc
+    plan = build_manifest_plan(
+        code,
+        client,
+        discovery,
+        device_tree=device_tree,
+        branch_overrides=branch_overrides,
+        selections=selections,
+        project_overrides=project_overrides,
+        exclude_paths=exclude_paths,
+        verify_branches=False,
+    )
 
     for conflict in plan.conflicts:
         issues.append(

@@ -7,7 +7,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 from droidtree.models.analysis import RepositoryAnalysis
-from droidtree.models.dependency import DependencyKind, DependencyReport, MatchStatus
+from droidtree.models.dependency import DependencyKind, DependencyReport
 from droidtree.models.repository import DeviceInfo, Repository
 from droidtree.models.rom import RomResearchReport
 from droidtree.models.version import VersionReport
