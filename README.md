@@ -15,7 +15,7 @@ Under incremental development:
 - [x] Stage 7 — Branch selection
 - [x] Stage 8 — Local manifest generation
 - [x] Stage 9 — Safe repository synchronization
-- [ ] Stage 10 — ROM research
+- [x] Stage 10 — ROM research
 - [ ] Stage 11 — Reports and SQLite history
 - [ ] Stage 12 — Tests, docs, polish
 

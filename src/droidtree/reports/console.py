@@ -19,6 +19,7 @@ from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.manifest import ManifestPlan
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
+from droidtree.models.rom import RomResearchReport, RomSupportStatus
 from droidtree.models.sync import PathAction, SyncInspection
 from droidtree.models.version import EvidenceLevel, MaintenanceStatus, VersionReport
 
@@ -642,6 +643,102 @@ def render_sync_inspection(inspection: SyncInspection) -> None:
             Panel(
                 "\n".join(f"- {escape(item)}" for item in inspection.warnings),
                 title="Warnings",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+
+
+def _summary_list(names: list[str], limit: int = 5) -> str:
+    if not names:
+        return "[dim]—[/dim]"
+    shown = ", ".join(escape(name) for name in names[:limit])
+    extra = len(names) - limit
+    return shown + (f" (+{extra} more)" if extra > 0 else "")
+
+
+def render_rom_report(report: RomResearchReport) -> None:
+    console.print(
+        Panel(
+            f"Codename: [bold]{escape(report.codename)}[/bold]\n{escape(report.summary)}",
+            title="ROM Compatibility",
+            expand=False,
+        )
+    )
+
+    table = Table(title="ROM Projects", title_justify="left")
+    table.add_column("ROM", no_wrap=True)
+    table.add_column("Support status", overflow="fold")
+    table.add_column("Official org repos", overflow="fold")
+    table.add_column("Community / unofficial repos", overflow="fold")
+    table.add_column("Support check", overflow="fold")
+    status_styles = {
+        RomSupportStatus.OFFICIAL_VERIFIED: "green",
+        RomSupportStatus.OFFICIAL_ORG_REPO: "yellow",
+        RomSupportStatus.NOT_FOUND: "red",
+        RomSupportStatus.UNKNOWN: "dim",
+    }
+    for item in report.roms:
+        style = status_styles[item.support_status]
+        community_all = item.community_repositories + item.unofficial_repositories
+        detail_lines = [escape(item.support_detail)]
+        for note in item.notes:
+            detail_lines.append(f"[dim]- {escape(note)}[/dim]")
+        table.add_row(
+            escape(item.rom),
+            f"[{style}]{escape(item.support_status.label)}[/{style}]",
+            _summary_list(item.official_repositories),
+            _summary_list(community_all),
+            "\n".join(detail_lines),
+        )
+    console.print(table)
+
+    if report.community_builds:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(name)}" for name in report.community_builds),
+                title=f"Community-maintained device trees ({len(report.community_builds)})",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if report.unofficial_ports:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(name)}" for name in report.unofficial_ports),
+                title=f"Unofficial personal ports ({len(report.unofficial_ports)})",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if report.related_code_repositories:
+        console.print(
+            Panel(
+                "\n".join(
+                    f"- {escape(name)}" for name in report.related_code_repositories[:15]
+                )
+                + (
+                    f"\n... and {len(report.related_code_repositories) - 15} more"
+                    if len(report.related_code_repositories) > 15
+                    else ""
+                ),
+                title=(
+                    "Related source repositories (not device support claims) "
+                    f"({len(report.related_code_repositories)})"
+                ),
+                border_style="dim",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if report.notes:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(note)}" for note in report.notes),
+                title="Notes",
                 border_style="yellow",
                 title_align="left",
                 expand=False,

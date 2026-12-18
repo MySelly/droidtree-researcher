@@ -28,12 +28,14 @@ from droidtree.analyzers.manifest_generation import (
     save_manifest,
 )
 from droidtree.analyzers.repository_analysis import analyze_repository
+from droidtree.analyzers.rom_research import research_roms
 from droidtree.analyzers.version_detection import detect_android_version
 from droidtree.core.cache import JsonCache
 from droidtree.core.config import Settings
 from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
+from droidtree.core.roms import OfficialSupportChecker
 from droidtree.core.selections import SelectionStore
 from droidtree.core.sync import (
     WorkspaceError,
@@ -53,6 +55,7 @@ from droidtree.reports.console import (
     render_dependency_report,
     render_discovery,
     render_manifest_plan,
+    render_rom_report,
     render_sync_inspection,
     render_version_report,
 )
@@ -764,6 +767,60 @@ def sync_cmd(
         err_console.print(f"[red]repo sync failed with exit code {return_code}.[/red]")
         raise typer.Exit(return_code if return_code > 0 else 1)
     console.print("[green]repo sync completed successfully.[/green]")
+
+
+@app.command("roms")
+def roms_cmd(
+    codename: str = typer.Argument(..., help="Device codename, e.g. garnet"),
+    limit: int = typer.Option(
+        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Skip official ROM website checks; only classify discovered repositories.",
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub and web check results and refetch."
+    ),
+) -> None:
+    """Research ROM compatibility and distinguish official support from unofficial ports."""
+    try:
+        clean = normalize_codename(codename)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    discovery_error: str | None = None
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            discovery = discover_device(clean, client, per_page=limit)
+            discovery_error = discovery.fatal_error
+            evaluated = evaluate_discovery(discovery)
+            if offline:
+                report = research_roms(
+                    clean, evaluated.repositories, check_official=False
+                )
+            else:
+                with OfficialSupportChecker(cache=cache, refresh=refresh) as checker:
+                    report = research_roms(
+                        clean, evaluated.repositories, checker=checker, check_official=True
+                    )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    render_rom_report(report)
+    if discovery_error:
+        err_console.print(f"[red]GitHub error:[/red] {escape(discovery_error)}")
+        raise typer.Exit(1)
 
 
 def main() -> None:

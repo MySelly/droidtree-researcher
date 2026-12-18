@@ -780,3 +780,42 @@ def test_sync_missing_repo_tool_errors(tmp_path, monkeypatch) -> None:
         _ManifestFakeClient.items = []
         _ManifestFakeClient.files = {}
         _ManifestFakeClient.branches = {}
+
+
+# -------------------------------------------------------------------- roms command
+
+
+def test_roms_offline_renders_classification(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "260")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    official = _api_item(1, "LineageOS/android_device_xiaomi_garnet")
+    official["owner"]["type"] = "Organization"
+    official["default_branch"] = "lineage-24.0"
+    unofficial = _api_item(2, "someone/device_xiaomi_garnet-unofficial")
+    unofficial["owner"]["type"] = "User"
+    unofficial["description"] = "Unofficial LineageOS port"
+    unofficial["default_branch"] = "main"
+    kernel = _api_item(3, "LineageOS/android_kernel_xiaomi_sm7435")
+    kernel["owner"]["type"] = "Organization"
+    kernel["default_branch"] = "lineage-24.0"
+    _ManifestFakeClient.items = [official, unofficial, kernel]
+    try:
+        result = runner.invoke(app, ["roms", "garnet", "--offline"])
+    finally:
+        _ManifestFakeClient.items = []
+    assert result.exit_code == 0
+    assert "ROM Compatibility" in result.output
+    assert "LineageOS" in result.output
+    assert "Official organisation repo" in result.output
+    assert "not independently verified" in result.output
+    assert "Unofficial personal ports" in result.output
+    assert "Related source repositories" in result.output
+
+
+def test_roms_invalid_codename_exits_2(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["roms", "bad codename!"])
+    assert result.exit_code == 2
