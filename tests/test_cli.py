@@ -428,3 +428,203 @@ def test_branches_invalid_repo_exits_2(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
     result = runner.invoke(app, ["branches", "invalid"])
     assert result.exit_code == 2
+
+
+# ---------------------------------------------------------------- manifest command
+
+
+class _ManifestFakeClient:
+    items: list[dict] = []
+    files: dict[str, str] = {}
+    branches: dict[str, list[str]] = {}
+    default_branch = "lineage-24.0"
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def search_repositories(self, query: str, **kwargs):
+        return self.items
+
+    def get_repository(self, full_name: str):
+        return {"default_branch": self.default_branch, "pushed_at": None}
+
+    def get_raw_file(self, full_name: str, ref: str, path: str):
+        return self.files.get(path)
+
+    def get_branches(self, full_name: str):
+        names = self.branches.get(full_name.lower(), [self.default_branch])
+        return [{"name": name} for name in names]
+
+
+def _manifest_setup():
+    from datetime import datetime, timezone
+    import json
+
+    now = datetime.now(timezone.utc).isoformat()
+    device_item = _api_item(1, "LineageOS/android_device_xiaomi_garnet")
+    device_item["owner"]["type"] = "Organization"
+    device_item["default_branch"] = "lineage-24.0"
+    device_item["updated_at"] = now
+    kernel_item = _api_item(2, "LineageOS/android_kernel_xiaomi_sm7435")
+    kernel_item["owner"]["type"] = "Organization"
+    kernel_item["default_branch"] = "lineage-24.0"
+    kernel_item["updated_at"] = now
+    vendor_item = _api_item(3, "TheMuppets/proprietary_vendor_xiaomi_garnet")
+    vendor_item["owner"]["type"] = "Organization"
+    vendor_item["default_branch"] = "lineage-24.0"
+    vendor_item["updated_at"] = now
+    hardware_item = _api_item(4, "LineageOS/android_hardware_xiaomi")
+    hardware_item["owner"]["type"] = "Organization"
+    hardware_item["default_branch"] = "lineage-24.0"
+    hardware_item["updated_at"] = now
+
+    _ManifestFakeClient.items = [device_item, kernel_item, vendor_item, hardware_item]
+    _ManifestFakeClient.branches = {
+        "lineageos/android_kernel_xiaomi_sm7435": ["lineage-24.0", "lineage-23.0"],
+    }
+    _ManifestFakeClient.files = {
+        "AndroidProducts.mk": "PRODUCT_MAKEFILES := $(LOCAL_DIR)/lineage_garnet.mk\n",
+        "BoardConfig.mk": "TARGET_KERNEL_SOURCE := kernel/xiaomi/sm7435\n",
+        "device.mk": "$(call inherit-product, vendor/xiaomi/garnet/garnet-vendor.mk)\n",
+        "lineage_garnet.mk": (
+            "$(call inherit-product, vendor/lineage/config/common_full_phone.mk)\n"
+            "PRODUCT_NAME := lineage_garnet\n"
+            "PRODUCT_DEVICE := garnet\n"
+        ),
+        "lineage.dependencies": json.dumps(
+            [
+                {"repository": "android_kernel_xiaomi_sm7435", "target_path": "kernel/xiaomi/sm7435"},
+                {"repository": "android_hardware_xiaomi", "target_path": "hardware/xiaomi"},
+            ]
+        ),
+    }
+
+
+def test_manifest_writes_and_preserves_existing(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    _manifest_setup()
+    try:
+        result = runner.invoke(app, ["manifest", "garnet"])
+        assert result.exit_code == 0
+        marker = tmp_path / "manifests" / "garnet_local_manifest.xml"
+        assert marker.exists()
+        root = ET.fromstring(marker.read_text(encoding="utf-8"))
+        paths = {elem.attrib["path"] for elem in root.findall("project")}
+        assert paths == {
+            "device/xiaomi/garnet",
+            "kernel/xiaomi/sm7435",
+            "vendor/xiaomi/garnet",
+            "hardware/xiaomi",
+        }
+        assert "Manifest written" in result.output
+
+        again = runner.invoke(app, ["manifest", "garnet"])
+        assert again.exit_code == 0
+        assert "Manifest unchanged" in again.output
+
+        original = marker.read_text(encoding="utf-8")
+        marker.write_text(original + "<!-- my custom edit -->\n", encoding="utf-8")
+        custom = marker.read_text(encoding="utf-8")
+
+        refused = runner.invoke(app, ["manifest", "garnet"])
+        assert refused.exit_code == 1
+        assert "Refused to overwrite" in refused.output
+        assert marker.read_text(encoding="utf-8") == custom  # preserved
+
+        forced = runner.invoke(app, ["manifest", "garnet", "--force"])
+        assert forced.exit_code == 0
+        assert "Manifest written" in forced.output
+        assert marker.read_text(encoding="utf-8") == original
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_manifest_print_with_branch_override(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    _manifest_setup()
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "manifest",
+                "garnet",
+                "--print",
+                "--branch",
+                "LineageOS/android_kernel_xiaomi_sm7435=lineage-23.0",
+            ],
+        )
+        assert result.exit_code == 0
+        start = result.output.index("<?xml")
+        xml_text = result.output[start:]
+        root = ET.fromstring(xml_text)
+        kernel_projects = [
+            p for p in root.findall("project") if p.attrib["path"] == "kernel/xiaomi/sm7435"
+        ]
+        assert kernel_projects[0].attrib["revision"] == "lineage-23.0"
+        assert not (tmp_path / "manifests" / "garnet_local_manifest.xml").exists()
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_manifest_invalid_branch_override_exits_2(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    result = runner.invoke(app, ["manifest", "garnet", "--branch", "nonsense"])
+    assert result.exit_code == 2
+    assert "Invalid branch override" in result.output
+
+
+def test_manifest_project_override_and_exclude(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    _manifest_setup()
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "manifest",
+                "garnet",
+                "--print",
+                "--project",
+                "vendor/xiaomi/garnet=TheMuppets/proprietary_vendor_xiaomi_garnet",
+                "--exclude",
+                "hardware/xiaomi",
+            ],
+        )
+        assert result.exit_code == 0
+        start = result.output.index("<?xml")
+        root = ET.fromstring(result.output[start:])
+        projects = {p.attrib["path"]: p.attrib for p in root.findall("project")}
+        assert "hardware/xiaomi" not in projects
+        assert (
+            projects["vendor/xiaomi/garnet"]["name"]
+            == "TheMuppets/proprietary_vendor_xiaomi_garnet"
+        )
+        assert "manual" in result.output.lower()
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}

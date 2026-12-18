@@ -13,7 +13,7 @@ Under incremental development:
 - [x] Stage 5 — Device tree / kernel / vendor analysis
 - [x] Stage 6 — Dependency relationship detection
 - [x] Stage 7 — Branch selection
-- [ ] Stage 8 — Local manifest generation
+- [x] Stage 8 — Local manifest generation
 - [ ] Stage 9 — Safe repository synchronization
 - [ ] Stage 10 — ROM research
 - [ ] Stage 11 — Reports and SQLite history

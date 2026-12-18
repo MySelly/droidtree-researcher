@@ -17,6 +17,7 @@ from droidtree.models.analysis import RepositoryAnalysis
 from droidtree.models.branch import BranchListing
 from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
+from droidtree.models.manifest import ManifestPlan
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
 from droidtree.models.version import EvidenceLevel, MaintenanceStatus, VersionReport
 
@@ -520,3 +521,54 @@ def _print_explanation(repo: Repository) -> None:
 def _format_date(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%d") if value else "—"
 
+
+
+def render_manifest_plan(plan: ManifestPlan) -> None:
+    lines = [
+        f"Codename: [bold]{escape(plan.codename)}[/bold]",
+        f"Device tree: [bold]{escape(plan.device_tree)}[/bold]",
+        f"Device tree branch: [bold]{escape(plan.device_tree_branch or '—')}[/bold]",
+        f"ROM flavor: {fmt_value(plan.rom_flavor)}",
+        f"Projects: {len(plan.projects)}",
+    ]
+    console.print(Panel("\n".join(lines), title="Local Manifest Plan", expand=False))
+
+    if plan.projects:
+        table = Table(title="Projects", title_justify="left")
+        table.add_column("Kind", no_wrap=True)
+        table.add_column("Destination path", no_wrap=True)
+        table.add_column("Repository", overflow="fold")
+        table.add_column("Revision", no_wrap=True)
+        table.add_column("Branch source", no_wrap=True)
+        table.add_column("Dependency status", no_wrap=True)
+        for project in plan.projects:
+            table.add_row(
+                escape(project.kind.label),
+                escape(project.path),
+                escape(project.name),
+                escape(project.revision),
+                escape(project.branch_source.label),
+                escape(project.status or "—"),
+            )
+        console.print(table)
+
+    if plan.conflicts:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in plan.conflicts),
+                title="Conflicts (manifest not generated)",
+                border_style="red",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if plan.warnings:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in plan.warnings),
+                title="Warnings",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )

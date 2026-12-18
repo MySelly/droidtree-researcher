@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -10,21 +11,19 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from droidtree.reports.console import (
-    fmt_value,
-    render_analysis,
-    render_branch_listing,
-    render_dependency_report,
-    render_discovery,
-    render_version_report,
-)
-
 from droidtree import __version__
 from droidtree.analyzers.branch_selection import REPO_NAME_RE as BRANCH_REPO_NAME_RE
 from droidtree.analyzers.branch_selection import list_branches
 from droidtree.analyzers.dependency_detection import (
     detect_dependencies,
     self_device_path,
+)
+from droidtree.analyzers.manifest_generation import (
+    build_manifest_plan,
+    parse_branch_overrides,
+    parse_project_overrides,
+    render_local_manifest,
+    save_manifest,
 )
 from droidtree.analyzers.repository_analysis import analyze_repository
 from droidtree.analyzers.version_detection import detect_android_version
@@ -37,7 +36,17 @@ from droidtree.core.selections import SelectionStore
 from droidtree.models.analysis import RepositoryAnalysis
 from droidtree.models.branch import BranchListing
 from droidtree.models.dependency import DependencyReport, MatchStatus
+from droidtree.models.manifest import ManifestWriteStatus
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
+from droidtree.reports.console import (
+    fmt_value,
+    render_analysis,
+    render_branch_listing,
+    render_dependency_report,
+    render_discovery,
+    render_manifest_plan,
+    render_version_report,
+)
 
 
 app = typer.Typer(
@@ -391,6 +400,160 @@ def dependencies_cmd(
 
 
 
+
+
+@app.command("manifest")
+def manifest_cmd(
+    codename: str = typer.Argument(..., help="Device codename, e.g. garnet"),
+    device_tree: str | None = typer.Option(
+        None,
+        "--device-tree",
+        "-d",
+        help="Device tree repository (owner/name) to use instead of auto-selecting.",
+    ),
+    branch_opts: list[str] = typer.Option(
+        [],
+        "--branch",
+        "-b",
+        help="Override branch for a repository: owner/name=branch (repeatable).",
+    ),
+    project_opts: list[str] = typer.Option(
+        [],
+        "--project",
+        "-p",
+        help="Override repository for a destination path: path=owner/name (repeatable).",
+    ),
+    exclude_opts: list[str] = typer.Option(
+        [],
+        "--exclude",
+        "-x",
+        help="Exclude a destination path from the manifest (repeatable).",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output manifest path (default: <data-dir>/manifests/<codename>_local_manifest.xml).",
+    ),
+    print_xml: bool = typer.Option(
+        False, "--print", help="Print the manifest XML to stdout instead of writing a file."
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite an existing manifest that differs (explicit approval).",
+    ),
+    verify_branches: bool = typer.Option(
+        True,
+        "--verify-branches/--no-verify-branches",
+        help="Check that each selected branch exists in its repository.",
+    ),
+    limit: int = typer.Option(
+        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """Generate a validated Android Repo local_manifest.xml for a device codename."""
+    try:
+        clean = normalize_codename(codename)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    try:
+        overrides = parse_branch_overrides(list(branch_opts))
+        project_overrides = parse_project_overrides(list(project_opts))
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    selections = SelectionStore(settings.selections_path)
+    discovery_error: str | None = None
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            discovery = discover_device(clean, client, per_page=limit)
+            if discovery.fatal_error:
+                discovery_error = discovery.fatal_error
+            evaluated = evaluate_discovery(discovery)
+            plan = build_manifest_plan(
+                clean,
+                client,
+                evaluated,
+                device_tree=device_tree,
+                branch_overrides=overrides,
+                selections=selections,
+                project_overrides=project_overrides,
+                exclude_paths=list(exclude_opts),
+                verify_branches=verify_branches,
+            )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    if discovery_error:
+        plan.warnings.insert(0, f"GitHub discovery error: {discovery_error}")
+        if not plan.projects:
+            render_manifest_plan(plan)
+            err_console.print(f"[red]GitHub error:[/red] {escape(discovery_error)}")
+            raise typer.Exit(1)
+
+    render_manifest_plan(plan)
+
+    if not plan.is_valid:
+        err_console.print(
+            "[red]Manifest not generated:[/red] resolve the conflicts above first."
+        )
+        raise typer.Exit(2)
+
+    try:
+        xml = render_local_manifest(plan)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    if print_xml:
+        typer.echo(xml, nl=False)
+        return
+
+    target = output or (settings.manifests_dir / f"{clean}_local_manifest.xml")
+    write_result = save_manifest(plan, target, force=force)
+    if write_result.status is ManifestWriteStatus.UNCHANGED:
+        console.print(f"[green]Manifest unchanged:[/green] {escape(write_result.path)}")
+        return
+    if write_result.status is ManifestWriteStatus.REFUSED:
+        if write_result.diff:
+            console.print(
+                Panel(
+                    escape(write_result.diff),
+                    title="Proposed changes (existing manifest preserved)",
+                    border_style="yellow",
+                    expand=False,
+                )
+            )
+        err_console.print(
+            f"[red]Refused to overwrite existing manifest:[/red] {escape(write_result.path)}. "
+            "Review the changes and re-run with --force to overwrite."
+        )
+        raise typer.Exit(1)
+
+    console.print(f"[green]Manifest written:[/green] {escape(write_result.path)}")
+    if write_result.diff:
+        console.print(
+            Panel(
+                escape(write_result.diff),
+                title="Changes written",
+                border_style="cyan",
+                expand=False,
+            )
+        )
 
 
 def main() -> None:
