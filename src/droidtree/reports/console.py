@@ -19,6 +19,7 @@ from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.manifest import ManifestPlan
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
+from droidtree.models.sync import PathAction, SyncInspection
 from droidtree.models.version import EvidenceLevel, MaintenanceStatus, VersionReport
 
 console = Console()
@@ -566,6 +567,80 @@ def render_manifest_plan(plan: ManifestPlan) -> None:
         console.print(
             Panel(
                 "\n".join(f"- {escape(item)}" for item in plan.warnings),
+                title="Warnings",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+
+
+def render_sync_inspection(inspection: SyncInspection) -> None:
+    if not inspection.manifest_exists:
+        manifest_state = "[cyan]new local manifest[/cyan]"
+    elif inspection.manifest_changed:
+        manifest_state = "[yellow]changed (approval required)[/yellow]"
+    else:
+        manifest_state = "[green]unchanged[/green]"
+    sync_state = (
+        "[green]ready[/green]" if inspection.can_sync else "[red]blocked by conflicts[/red]"
+    )
+    lines = [
+        f"Workspace: [bold]{escape(inspection.workspace)}[/bold]",
+        f"Codename: [bold]{escape(inspection.codename)}[/bold]",
+        f"Device tree: {escape(inspection.device_tree)}",
+        f"Target local manifest: {escape(inspection.manifest_path)}",
+        f"Manifest state: {manifest_state}",
+        f"Sync readiness: {sync_state}",
+    ]
+    console.print(Panel("\n".join(lines), title="Workspace Inspection", expand=False))
+
+    if inspection.project_inspections:
+        table = Table(title="Destination Paths", title_justify="left")
+        table.add_column("Action", no_wrap=True)
+        table.add_column("Path", no_wrap=True)
+        table.add_column("Repository", overflow="fold")
+        table.add_column("Branch", no_wrap=True)
+        table.add_column("Details", overflow="fold")
+        for item in inspection.project_inspections:
+            style = {
+                PathAction.CREATE: "green",
+                PathAction.UPDATE: "cyan",
+                PathAction.CONFLICT: "red",
+            }[item.action]
+            table.add_row(
+                f"[{style}]{item.action.label}[/{style}]",
+                escape(item.path),
+                escape(item.repository),
+                escape(item.branch),
+                escape(item.message),
+            )
+        console.print(table)
+
+    if inspection.manifest_diff:
+        console.print(
+            Panel(
+                escape(inspection.manifest_diff),
+                title="Proposed manifest changes",
+                border_style="cyan",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if inspection.conflicts:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in inspection.conflicts),
+                title="Conflicts (sync blocked)",
+                border_style="red",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if inspection.warnings:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in inspection.warnings),
                 title="Warnings",
                 border_style="yellow",
                 title_align="left",

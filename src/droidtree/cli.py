@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +35,12 @@ from droidtree.core.discovery import discover_device, normalize_codename
 from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
 from droidtree.core.selections import SelectionStore
+from droidtree.core.sync import (
+    WorkspaceError,
+    find_workspace,
+    prepare_sync,
+    write_local_manifest,
+)
 from droidtree.models.analysis import RepositoryAnalysis
 from droidtree.models.branch import BranchListing
 from droidtree.models.dependency import DependencyReport, MatchStatus
@@ -45,6 +53,7 @@ from droidtree.reports.console import (
     render_dependency_report,
     render_discovery,
     render_manifest_plan,
+    render_sync_inspection,
     render_version_report,
 )
 
@@ -554,6 +563,207 @@ def manifest_cmd(
                 expand=False,
             )
         )
+
+
+def _repo_executable() -> str | None:
+    """Locate the Android Repo tool (monkeypatched in tests)."""
+    return shutil.which("repo")
+
+
+def _run_repo_sync(command: list[str], workspace: Path) -> int:
+    """Execute the local repo tool. Never runs scripts from repositories."""
+    try:
+        completed = subprocess.run(command, cwd=workspace, check=False)
+    except OSError as exc:
+        err_console.print(f"[red]Could not execute the repo tool:[/red] {escape(str(exc))}")
+        return 127
+    return completed.returncode
+
+
+@app.command("sync")
+def sync_cmd(
+    codename: str = typer.Argument(..., help="Device codename, e.g. garnet"),
+    workspace: Path = typer.Option(
+        Path.cwd(),
+        "--workspace",
+        "-w",
+        help="Android Repo workspace root (directory containing .repo); default current directory.",
+    ),
+    device_tree: str | None = typer.Option(
+        None,
+        "--device-tree",
+        "-d",
+        help="Device tree repository (owner/name) to use instead of auto-selecting.",
+    ),
+    branch_opts: list[str] = typer.Option(
+        [],
+        "--branch",
+        "-b",
+        help="Override branch for a repository: owner/name=branch (repeatable).",
+    ),
+    project_opts: list[str] = typer.Option(
+        [],
+        "--project",
+        "-p",
+        help="Override repository for a destination path: path=owner/name (repeatable).",
+    ),
+    exclude_opts: list[str] = typer.Option(
+        [],
+        "--exclude",
+        "-x",
+        help="Exclude a destination path from the manifest (repeatable).",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Approve manifest changes and repo sync execution without prompting.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Inspect the workspace and show what would change without writing or syncing.",
+    ),
+    verify_branches: bool = typer.Option(
+        True,
+        "--verify-branches/--no-verify-branches",
+        help="Check that each selected branch exists in its repository.",
+    ),
+    limit: int = typer.Option(
+        50, "--limit", "-n", min=1, max=100, help="Results requested per GitHub search query."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached GitHub responses and refetch."
+    ),
+) -> None:
+    """Safely prepare a local manifest and run repo sync for selected projects."""
+    try:
+        clean = normalize_codename(codename)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    try:
+        overrides = parse_branch_overrides(list(branch_opts))
+        project_overrides = parse_project_overrides(list(project_opts))
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    try:
+        workspace_path = find_workspace(workspace)
+    except WorkspaceError as exc:
+        err_console.print(f"[red]Workspace error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    repo_executable = _repo_executable()
+    if not dry_run and repo_executable is None:
+        err_console.print(
+            "[red]Error:[/red] Android 'repo' tool not found in PATH. Install it or use "
+            "--dry-run to inspect only."
+        )
+        raise typer.Exit(1)
+
+    settings = Settings.load()
+    cache = JsonCache(settings.cache_dir)
+    selections = SelectionStore(settings.selections_path)
+    discovery_error: str | None = None
+    try:
+        with GitHubClient(
+            token=settings.github_token, cache=cache, refresh=refresh
+        ) as client:
+            discovery = discover_device(clean, client, per_page=limit)
+            if discovery.fatal_error:
+                discovery_error = discovery.fatal_error
+            evaluated = evaluate_discovery(discovery)
+            plan = build_manifest_plan(
+                clean,
+                client,
+                evaluated,
+                device_tree=device_tree,
+                branch_overrides=overrides,
+                selections=selections,
+                project_overrides=project_overrides,
+                exclude_paths=list(exclude_opts),
+                verify_branches=verify_branches,
+            )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    except GitHubError as exc:
+        err_console.print(f"[red]GitHub error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+
+    if discovery_error:
+        plan.warnings.insert(0, f"GitHub discovery error: {discovery_error}")
+    render_manifest_plan(plan)
+    if not plan.is_valid:
+        err_console.print("[red]Sync aborted:[/red] manifest plan has conflicts.")
+        raise typer.Exit(2)
+
+    try:
+        xml = render_local_manifest(plan)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from None
+
+    inspection = prepare_sync(workspace_path, plan, xml)
+    render_sync_inspection(inspection)
+    if inspection.conflicts:
+        err_console.print(
+            "[red]Sync aborted:[/red] resolve the workspace conflicts above first. "
+            "No files were modified."
+        )
+        raise typer.Exit(1)
+
+    if dry_run:
+        console.print(
+            "[cyan]Dry run:[/cyan] no files were written and repo sync was not executed."
+        )
+        return
+
+    manifest_path = Path(inspection.manifest_path)
+    if inspection.manifest_exists and inspection.manifest_changed:
+        if not yes:
+            approved = typer.confirm(
+                f"Overwrite existing local manifest {manifest_path}?", default=False
+            )
+            if not approved:
+                err_console.print(
+                    "[yellow]Aborted: existing manifest preserved; no repositories "
+                    "were modified.[/yellow]"
+                )
+                raise typer.Exit(1)
+
+    if inspection.manifest_changed or not manifest_path.exists():
+        write_local_manifest(manifest_path, xml)
+        console.print(f"[green]Local manifest written:[/green] {escape(str(manifest_path))}")
+    else:
+        console.print(f"[dim]Local manifest unchanged: {escape(str(manifest_path))}[/dim]")
+
+    paths = [project.path for project in plan.projects]
+    if not yes:
+        console.print(
+            f"[bold]About to download/update {len(paths)} project(s):[/bold] "
+            + escape(", ".join(paths))
+        )
+        approved = typer.confirm(
+            f"Run 'repo sync' for {len(paths)} project(s) in {workspace_path}?",
+            default=False,
+        )
+        if not approved:
+            console.print(
+                "[yellow]Sync cancelled: manifest was written, no repositories were "
+                "modified.[/yellow]"
+            )
+            return
+
+    command = [repo_executable or "repo", "sync", "-c", *paths]
+    console.print(f"Running: {escape(' '.join(command))}")
+    return_code = _run_repo_sync(command, workspace_path)
+    if return_code != 0:
+        err_console.print(f"[red]repo sync failed with exit code {return_code}.[/red]")
+        raise typer.Exit(return_code if return_code > 0 else 1)
+    console.print("[green]repo sync completed successfully.[/green]")
 
 
 def main() -> None:

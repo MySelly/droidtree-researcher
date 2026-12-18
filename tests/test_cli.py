@@ -628,3 +628,155 @@ def test_manifest_project_override_and_exclude(tmp_path, monkeypatch) -> None:
         _ManifestFakeClient.items = []
         _ManifestFakeClient.files = {}
         _ManifestFakeClient.branches = {}
+
+
+# -------------------------------------------------------------------- sync command
+
+
+def _sync_setup(tmp_path, monkeypatch):
+    import shutil
+    from droidtree import cli
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    (workspace / ".repo").mkdir(parents=True)
+    monkeypatch.setenv("DROIDTREE_HOME", str(home))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(cli, "GitHubClient", _ManifestFakeClient)
+    calls: list[tuple[list[str], str]] = []
+
+    def fake_runner(command, cwd):
+        calls.append((list(command), str(cwd)))
+        return 0
+
+    monkeypatch.setattr(cli, "_repo_executable", lambda: "/usr/bin/repo")
+    monkeypatch.setattr(cli, "_run_repo_sync", fake_runner)
+    _manifest_setup()
+    return cli, workspace, calls
+
+
+def test_sync_requires_repo_workspace(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("COLUMNS", "200")
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    result = runner.invoke(app, ["sync", "garnet", "--workspace", str(plain_dir)])
+    assert result.exit_code == 1
+    assert "not an Android Repo workspace" in result.output
+
+
+def test_sync_dry_run_writes_nothing_and_runs_nothing(tmp_path, monkeypatch) -> None:
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    try:
+        result = runner.invoke(
+            app, ["sync", "garnet", "--workspace", str(workspace), "--dry-run"]
+        )
+        assert result.exit_code == 0
+        assert "Dry run" in result.output
+        assert "Destination Paths" in result.output
+        assert not (workspace / ".repo" / "local_manifests").exists()
+        assert calls == []
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_sync_yes_writes_manifest_and_runs_repo_sync(tmp_path, monkeypatch) -> None:
+    import xml.etree.ElementTree as ET
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    try:
+        result = runner.invoke(
+            app, ["sync", "garnet", "--workspace", str(workspace), "--yes"]
+        )
+        assert result.exit_code == 0, result.output
+        manifest = workspace / ".repo" / "local_manifests" / "droidtree-garnet.xml"
+        assert manifest.exists()
+        root = ET.fromstring(manifest.read_text(encoding="utf-8"))
+        assert len(root.findall("project")) == 4
+        assert len(calls) == 1
+        command, cwd = calls[0]
+        assert command == [
+            "/usr/bin/repo",
+            "sync",
+            "-c",
+            "device/xiaomi/garnet",
+            "kernel/xiaomi/sm7435",
+            "vendor/xiaomi/garnet",
+            "hardware/xiaomi",
+        ]
+        assert cwd == str(workspace.resolve())
+        assert "repo sync completed successfully" in result.output
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_sync_existing_manifest_requires_approval(tmp_path, monkeypatch) -> None:
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    try:
+        manifest = workspace / ".repo" / "local_manifests" / "droidtree-garnet.xml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("<manifest><!-- custom --></manifest>", encoding="utf-8")
+
+        refused = runner.invoke(
+            app,
+            ["sync", "garnet", "--workspace", str(workspace)],
+            input="n\n",
+        )
+        assert refused.exit_code == 1
+        assert "preserved" in refused.output
+        assert manifest.read_text(encoding="utf-8") == "<manifest><!-- custom --></manifest>"
+        assert calls == []
+
+        forced = runner.invoke(
+            app,
+            ["sync", "garnet", "--workspace", str(workspace), "--yes"],
+        )
+        assert forced.exit_code == 0
+        assert "<!-- custom -->" not in manifest.read_text(encoding="utf-8")
+        assert len(calls) == 1
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_sync_conflict_blocks_all_modifications(tmp_path, monkeypatch) -> None:
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    try:
+        device_dir = workspace / "device" / "xiaomi" / "garnet"
+        device_dir.mkdir(parents=True)
+        (device_dir / "notes.txt").write_text("important", encoding="utf-8")
+
+        result = runner.invoke(
+            app, ["sync", "garnet", "--workspace", str(workspace), "--yes"]
+        )
+        assert result.exit_code == 1
+        assert "Conflicts" in result.output
+        assert not (workspace / ".repo" / "local_manifests").exists()
+        assert calls == []
+        assert (device_dir / "notes.txt").read_text(encoding="utf-8") == "important"
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+
+
+def test_sync_missing_repo_tool_errors(tmp_path, monkeypatch) -> None:
+    cli, workspace, calls = _sync_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_repo_executable", lambda: None)
+    try:
+        result = runner.invoke(
+            app, ["sync", "garnet", "--workspace", str(workspace), "--yes"]
+        )
+        assert result.exit_code == 1
+        assert "repo' tool not found" in result.output
+        assert calls == []
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
