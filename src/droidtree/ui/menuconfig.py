@@ -28,6 +28,7 @@ class ViewName(str, Enum):
     PROJECT_LIST = "project_list"
     PROJECT_DETAIL = "project_detail"
     BRANCH_LIST = "branch_list"
+    DEVICE_TREE_BRANCH_LIST = "device_tree_branch_list"
     REPO_LIST = "repo_list"
     DEPENDENCIES = "dependencies"
 
@@ -112,6 +113,7 @@ class MenuConfigState:
         self._saved_config = config.model_copy(deep=True)
         self.device_tree = config.device_tree
         self.device_tree_branch = config.device_tree_branch
+        self.device_tree_branches: list[BranchChoice] | None = None
         self.project_candidates = {
             key.lower(): list(value) for key, value in (project_candidates or {}).items()
         }
@@ -215,6 +217,8 @@ class MenuConfigState:
             parts.append(f"Project {view.context}")
         elif view.name is ViewName.BRANCH_LIST:
             parts.append("Branch Selection")
+        elif view.name is ViewName.DEVICE_TREE_BRANCH_LIST:
+            parts.append("Device Tree Branch Selection")
         elif view.name is ViewName.REPO_LIST:
             parts.append("Repository Selection")
         elif view.name is ViewName.DEPENDENCIES:
@@ -287,6 +291,32 @@ class MenuConfigState:
                     label += f"  (default: {candidate.default_branch})"
                 entries.append(
                     Entry(candidate.full_name, label, help="Select this device tree repository.")
+                )
+            entries.append(
+                Entry(
+                    "device_tree_branch",
+                    f"Branch: {self.device_tree_branch or 'unknown'}  --->",
+                    help=(
+                        f"Choose a branch for {self.device_tree} "
+                        "(branches are loaded when this entry is opened)."
+                    ),
+                )
+            )
+            return entries
+
+        if view.name is ViewName.DEVICE_TREE_BRANCH_LIST:
+            if not self.device_tree_branches:
+                return []
+            entries = []
+            for branch in self.device_tree_branches:
+                marker = "(*)" if branch.name == self.device_tree_branch else "( )"
+                suffix = f"  {branch.label}" if branch.label else ""
+                entries.append(
+                    Entry(
+                        branch.name,
+                        f"{marker} {branch.name}{suffix}",
+                        help=f"Select branch '{branch.name}' for {self.device_tree}.",
+                    )
                 )
             return entries
 
@@ -510,10 +540,34 @@ class MenuConfigState:
             return
 
         if view.name is ViewName.DEVICE_TREE:
-            candidate = self.device_tree_candidates[index]
+            key = entries[index].key
+            if key == "device_tree_branch":
+                if self._load_device_tree_branches():
+                    branches = self.device_tree_branches or []
+                    current = next(
+                        (
+                            i
+                            for i, branch in enumerate(branches)
+                            if branch.name == self.device_tree_branch
+                        ),
+                        0,
+                    )
+                    self.view_stack.append(
+                        ViewState(ViewName.DEVICE_TREE_BRANCH_LIST, index=current)
+                    )
+                return
+            candidate = next(
+                (
+                    item
+                    for item in self.device_tree_candidates
+                    if item.full_name == key
+                ),
+                self.device_tree_candidates[min(index, len(self.device_tree_candidates) - 1)],
+            )
             if candidate.full_name.lower() != self.device_tree.lower():
                 self.device_tree = candidate.full_name
                 self.device_tree_branch = candidate.default_branch
+                self.device_tree_branches = None
                 self.projects = []
                 self.status_message = (
                     f"Device tree changed to {candidate.full_name}; dependency slots were "
@@ -579,6 +633,17 @@ class MenuConfigState:
             self.view_stack.pop()
             return
 
+        if view.name is ViewName.DEVICE_TREE_BRANCH_LIST:
+            if not self.device_tree_branches:
+                return
+            choice = self.device_tree_branches[index]
+            self.device_tree_branch = choice.name
+            self.status_message = (
+                f"Selected branch '{choice.name}' for {self.device_tree}."
+            )
+            self.view_stack.pop()
+            return
+
         if view.name is ViewName.REPO_LIST:
             project = self._project(view.context)
             if project is None:
@@ -602,27 +667,44 @@ class MenuConfigState:
         if view.name is ViewName.DEPENDENCIES:
             self.view_stack.pop()
 
-    def _load_branches(self, project: EditableProject) -> bool:
-        if project.branches is not None:
-            return True
+    def _fetch_branch_choices(
+        self, repo_name: str, current_branch: str | None
+    ) -> list[BranchChoice] | None:
         try:
-            choices = list(self.branch_loader(project.repository))
+            choices = list(self.branch_loader(repo_name))
         except Exception as exc:  # noqa: BLE001 - shown to the user in a dialog
             self.dialog = Dialog(
                 "Branch lookup failed", [str(exc)], options=["OK"], kind="message"
             )
-            return False
+            return None
         if not choices:
             self.dialog = Dialog(
                 "Branches",
-                [f"No branches could be loaded for {project.repository}."],
+                [f"No branches could be loaded for {repo_name}."],
                 options=["OK"],
                 kind="message",
             )
+            return None
+        if current_branch and not any(branch.name == current_branch for branch in choices):
+            choices.insert(0, BranchChoice(name=current_branch, label="current value"))
+        return choices
+
+    def _load_branches(self, project: EditableProject) -> bool:
+        if project.branches is not None:
+            return True
+        choices = self._fetch_branch_choices(project.repository, project.branch)
+        if choices is None:
             return False
-        if not any(branch.name == project.branch for branch in choices):
-            choices.insert(0, BranchChoice(name=project.branch, label="current value"))
         project.branches = choices
+        return True
+
+    def _load_device_tree_branches(self) -> bool:
+        if self.device_tree_branches is not None:
+            return True
+        choices = self._fetch_branch_choices(self.device_tree, self.device_tree_branch)
+        if choices is None:
+            return False
+        self.device_tree_branches = choices
         return True
 
     # ---------------------------------------------------------------- actions

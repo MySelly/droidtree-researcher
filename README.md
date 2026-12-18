@@ -189,7 +189,7 @@ A repository in an official ROM GitHub organisation is reported as an **indicato
  ↑↓/jk Move   Enter Open/Select   Space Toggle   Esc/← Back   ? Help   s Save   q Quit
 ```
 
-- **Device tree** — radio list `(*)` / `( )` of discovered device tree repositories. Changing it resets dependency slots because dependencies differ per tree.
+- **Device tree** — radio list `(*)` / `( )` of discovered device tree repositories, plus a **Branch** entry to pick any branch of the selected device tree (branches load when opened, with Android version and latest commit). Changing the repository resets dependency slots because dependencies differ per tree; changing only its branch keeps them.
 - **Kernel / Vendor / Hardware / Other dependencies** — checkbox lists `[x]` / `[ ]`; `Space` includes or excludes a project.
 - **Project submenu** (`Enter` on a project) — toggle inclusion, choose **Branch** from a lazily loaded list (shows Android version, last commit date and subject), or choose an alternative **Repository** among discovered candidates (resets the branch to that repo's default). You can choose a different branch for every repository.
 - **Dependency report** — read-only view of detected dependencies with verification statuses.
@@ -270,7 +270,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (319 tests, no network needed)
+tests/                           # pytest suite (321 tests, no network needed)
 ```
 
 ## Development

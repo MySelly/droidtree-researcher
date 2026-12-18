@@ -717,3 +717,47 @@ def test_map_key_text_input_mode() -> None:
     assert map_key(127, text_input=True) == "BACKSPACE"
     assert map_key(ord(" "), text_input=True) == "CHAR: "
     assert map_key(ord("q")) == "QUIT"
+
+
+def test_device_tree_branch_can_be_changed() -> None:
+    state, _saved, _manifests = make_state()
+    assert state.entries()[0].key == "device_tree"
+    state.handle_key("ENTER")  # open device tree view
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE
+    entries = state.entries()
+    assert entries[-1].key == "device_tree_branch"
+    assert "lineage-24.0" in entries[-1].label
+
+    enter_entry(state, "device_tree_branch")  # open branch list
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    branch_entries = state.entries()
+    assert [e.key for e in branch_entries] == ["lineage-24.0", "lineage-23.0", "lineage-22.2"]
+    assert branch_entries[0].label.startswith("(*)")
+    # The default branch (lineage-24.0) is preselected.
+    assert state.view_stack[-1].index == 0
+    screen = render_screen(state, width=100, height=24)
+    assert "Device Tree Branch Selection" in screen.lines[0]
+
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE
+    assert state.device_tree_branch == "lineage-23.0"
+    assert "Selected branch 'lineage-23.0'" in state.status_message
+    assert state.dirty is True
+    # Projects are preserved when only the device tree branch changes.
+    assert len(state.projects) == 2
+    config = state.to_config()
+    assert config.device_tree_branch == "lineage-23.0"
+    assert config.branch_overrides()[config.device_tree.lower()] == "lineage-23.0"
+
+
+def test_device_tree_branch_loader_error_shows_dialog() -> None:
+    def failing_loader(repo_name):
+        raise RuntimeError("GitHub unavailable")
+
+    state, _saved, _manifests = make_state(branch_loader=failing_loader)
+    state.handle_key("ENTER")
+    enter_entry(state, "device_tree_branch")
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE
+    assert state.dialog is not None and state.dialog.title == "Branch lookup failed"
+    assert state.device_tree_branch == "lineage-24.0"
