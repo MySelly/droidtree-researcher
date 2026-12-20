@@ -15,6 +15,7 @@ from rich.table import Table
 
 from droidtree.models.analysis import RepositoryAnalysis
 from droidtree.models.branch import BranchListing
+from droidtree.models.clone import CloneAction, ClonePlan
 from droidtree.models.dependency import DependencyReport, MatchStatus
 from droidtree.models.evaluation import RepoClassification
 from droidtree.models.manifest import ManifestPlan
@@ -739,6 +740,63 @@ def render_rom_report(report: RomResearchReport) -> None:
             Panel(
                 "\n".join(f"- {escape(note)}" for note in report.notes),
                 title="Notes",
+                border_style="yellow",
+                title_align="left",
+                expand=False,
+            )
+        )
+
+
+def render_clone_plan(plan: ClonePlan) -> None:
+    clone_count = sum(1 for item in plan.items if item.action is CloneAction.CLONE)
+    update_count = sum(1 for item in plan.items if item.action is CloneAction.UPDATE)
+    lines = [
+        f"Workspace: [bold]{escape(plan.workspace)}[/bold]",
+        f"Projects: {len(plan.items)} ({clone_count} to clone, {update_count} to update)",
+        "Readiness: "
+        + (
+            "[green]ready[/green]"
+            if plan.can_clone
+            else "[red]blocked by conflicts[/red]"
+        ),
+    ]
+    console.print(Panel("\n".join(lines), title="Auto Clone Plan", expand=False))
+    if plan.items:
+        table = Table(title="Repositories", title_justify="left")
+        table.add_column("Action", no_wrap=True)
+        table.add_column("Destination path", no_wrap=True)
+        table.add_column("Repository", overflow="fold")
+        table.add_column("Branch", no_wrap=True)
+        table.add_column("URL", overflow="fold")
+        styles = {
+            CloneAction.CLONE: "green",
+            CloneAction.UPDATE: "cyan",
+            CloneAction.CONFLICT: "red",
+        }
+        for item in plan.items:
+            table.add_row(
+                f"[{styles[item.action]}]{escape(item.action.label)}[/{styles[item.action]}]",
+                escape(item.project.path),
+                escape(item.project.repository),
+                escape(item.project.revision),
+                escape(item.project.url),
+            )
+        console.print(table)
+    if plan.conflicts:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in plan.conflicts),
+                title="Conflicts (clone blocked)",
+                border_style="red",
+                title_align="left",
+                expand=False,
+            )
+        )
+    if plan.warnings:
+        console.print(
+            Panel(
+                "\n".join(f"- {escape(item)}" for item in plan.warnings),
+                title="Warnings",
                 border_style="yellow",
                 title_align="left",
                 expand=False,

@@ -996,6 +996,60 @@ def test_menuconfig_generate_writes_config_and_manifest(tmp_path, monkeypatch) -
     assert "menuconfig closed" in result.output
 
 
+def test_menuconfig_repairs_stale_config_with_zero_projects(tmp_path, monkeypatch) -> None:
+    from droidtree import cli
+    from droidtree.commands import menuconfig as mc
+    from droidtree.core.device_config import load_device_config, save_device_config
+    from droidtree.models.menuconfig import DeviceConfig
+
+    monkeypatch.setenv("DROIDTREE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "220")
+    monkeypatch.setattr(cli, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "GitHubClient", _ReportFakeClient)
+    monkeypatch.setattr(mc, "_is_interactive", lambda: True)
+
+    cfg_path = tmp_path / "configs" / "garnet.config.json"
+    save_device_config(
+        DeviceConfig(
+            codename="garnet",
+            device_tree="LineageOS/android_device_xiaomi_garnet",
+            device_tree_branch="lineage-24.0",
+            projects=[],
+        ),
+        cfg_path,
+    )
+    seen = []
+    dialog_lines = []
+
+    def fake_ui(state):
+        seen.append([p.path for p in state.projects])
+        entries = state.entries()
+        index = next(i for i, entry in enumerate(entries) if entry.key == "save")
+        state.view_stack[-1].index = index
+        state.handle_key("ENTER")
+        if state.dialog is not None:
+            dialog_lines.extend(state.dialog.lines)
+        state.exit_requested = True
+
+    monkeypatch.setattr(mc, "_run_menuconfig_ui", fake_ui)
+    _manifest_setup()
+    _ReportFakeClient.commits = [_commit_item(5, "fix")]
+    try:
+        result = runner.invoke(app, ["menuconfig", "garnet"])
+    finally:
+        _ManifestFakeClient.items = []
+        _ManifestFakeClient.files = {}
+        _ManifestFakeClient.branches = {}
+        _ReportFakeClient.commits = []
+
+    assert result.exit_code == 0, result.output
+    assert seen and len(seen[0]) == 3
+    config = load_device_config(cfg_path)
+    assert len(config.projects) == 3
+    assert all(project.enabled for project in config.projects)
+    assert any("3 enabled" in line for line in dialog_lines)
+
+
 def test_manifest_uses_menuconfig_file(tmp_path, monkeypatch) -> None:
     import xml.etree.ElementTree as ET
     from droidtree import cli

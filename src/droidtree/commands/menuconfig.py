@@ -20,9 +20,11 @@ from droidtree.core.device_config import (
     build_project_candidates,
     config_from_plan,
     default_config_path,
+    dependency_row_targets,
     format_dependency_rows,
     load_device_config,
     make_branch_choices,
+    merge_config_with_plan,
     save_device_config,
 )
 from droidtree.core.discovery import discover_device, normalize_codename
@@ -32,6 +34,7 @@ from droidtree.models.manifest import ManifestWriteStatus
 from droidtree.ui.menuconfig import (
     MenuConfigState,
     SavedConfig,
+    TreeContext,
     WelcomeState,
 )
 
@@ -146,8 +149,12 @@ def _run_config_session(
                     discovered=evaluated.repositories,
                     codename=plan.codename or clean,
                 )
-                base_config = config_from_plan(plan)
-                config = existing if existing is not None else base_config
+                base_config = config_from_plan(plan, dependency_report)
+                config = (
+                    merge_config_with_plan(existing, base_config)
+                    if existing is not None
+                    else base_config
+                )
 
                 def branch_loader(repo_name: str):
                     listing = list_branches(repo_name, client, limit=30)
@@ -160,6 +167,50 @@ def _run_config_session(
                         f"Configuration saved to {cfg_path}\n"
                         f"Device tree: {cfg.device_tree} @ {cfg.device_tree_branch or 'unknown'}\n"
                         f"Projects: {len(cfg.projects)} ({enabled} enabled)"
+                    )
+
+                def tree_context_loader(
+                    repo_name: str, branch: str | None
+                ) -> TreeContext:
+                    overrides_for_tree = (
+                        {repo_name.lower(): branch} if branch else {}
+                    )
+                    tree_plan = build_manifest_plan(
+                        clean,
+                        client,
+                        evaluated,
+                        device_tree=repo_name,
+                        branch_overrides=overrides_for_tree,
+                        verify_branches=False,
+                    )
+                    if tree_plan.conflicts:
+                        raise ValueError(
+                            "Could not build projects for the selected device tree: "
+                            + "; ".join(tree_plan.conflicts[:3])
+                        )
+                    tree_branch = branch or tree_plan.device_tree_branch or None
+                    tree_analysis = analyze_repository(
+                        repo_name, client, branch=tree_branch
+                    )
+                    tree_report = detect_dependencies(
+                        repo_name,
+                        client,
+                        branch=tree_branch,
+                        analysis=tree_analysis,
+                        discovered=evaluated.repositories,
+                        codename=tree_plan.codename or clean,
+                    )
+                    tree_config = config_from_plan(tree_plan, tree_report)
+                    return TreeContext(
+                        projects=tree_config.projects,
+                        project_candidates=build_project_candidates(
+                            tree_plan,
+                            tree_report,
+                            evaluated.repositories,
+                            tree_plan.codename or clean,
+                        ),
+                        dependency_rows=format_dependency_rows(tree_report),
+                        dependency_targets=dependency_row_targets(tree_report),
                     )
 
                 def manifest_callback(cfg) -> str:
@@ -197,9 +248,11 @@ def _run_config_session(
                         plan, dependency_report, evaluated.repositories, plan.codename or clean
                     ),
                     dependency_rows=format_dependency_rows(dependency_report),
+                    dependency_targets=dependency_row_targets(dependency_report),
                     branch_loader=branch_loader,
                     save_callback=save_callback,
                     manifest_callback=manifest_callback,
+                    tree_context_loader=tree_context_loader,
                 )
 
             state = _run_loading_screen(

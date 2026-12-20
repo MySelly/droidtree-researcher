@@ -39,7 +39,7 @@ from droidtree.models.manifest import (
 from droidtree.models.repository import DiscoveryResult, RepoKind, Repository
 
 REMOTE_NAME = "droidtree-github"
-GITHUB_FETCH_URL = "https://github.com/"
+GITHUB_FETCH_URL = "https://github.com"
 
 _DEVICE_RE = re.compile(r"^(?:android_)?device_([a-z0-9]+)_([a-z0-9_.-]+)$", re.IGNORECASE)
 _VENDOR_RE = re.compile(

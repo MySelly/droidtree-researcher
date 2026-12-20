@@ -76,6 +76,10 @@ droidtree manifest garnet \
   --project vendor/xiaomi/garnet=TheMuppets/proprietary_vendor_xiaomi_garnet \
   --branch LineageOS/android_kernel_xiaomi_sm7435=lineage-24.0
 
+# 7b. Auto-clone all manifest repositories with progress bars (no repo tool needed)
+droidtree clone garnet --workspace /path/to/checkout --dry-run
+droidtree clone garnet --workspace /path/to/checkout
+
 # 8. Safely inspect a repo workspace and sync (start with --dry-run)
 droidtree sync garnet --workspace /path/to/android/workspace --device-tree LineageOS/android_device_xiaomi_garnet --dry-run
 droidtree sync garnet --workspace /path/to/android/workspace --device-tree LineageOS/android_device_xiaomi_garnet
@@ -102,6 +106,7 @@ droidtree history 1 --format html --output /tmp/report.html
 | `droidtree manifest <codename>` | Build and validate `local_manifest.xml`. Options: `--config PATH`, `--device-tree`, `--branch owner/name=branch`, `--project path=owner/name`, `--exclude path`, `--output`, `--print`, `--force`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree sync <codename>` | Inspect an Android Repo workspace, install the local manifest with approval, and run `repo sync`. Options: `--workspace`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--yes`, `--dry-run`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree menuconfig [codename]` | Kernel-style interactive TUI (`curses`) to configure the device tree, dependency repositories and branches, then save a `.config`-like JSON and generate the local manifest. Omit `<codename>` to start at a help/start screen listing saved configs and an "Enter a device codename…" option. Options: `--config`, `--device-tree`, `--limit`, `--refresh`. |
+| `droidtree clone <codename>` | Automatically `git clone` / update every repository of a manifest with progress bars. Uses `~/.droidtree/manifests/<codename>_local_manifest.xml` when present, or builds the plan from GitHub (or pass `--manifest PATH`). Options: `--workspace/-w`, `--manifest/-m`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--dry-run`, `--yes/-y`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree roms <codename>` | Research ROM support and classify community builds, unofficial ports and related source repos. Options: `--limit`, `--offline`, `--refresh`. |
 | `droidtree report <codename>` | Generate JSON/HTML/TXT reports and save to SQLite. Options: `--device-tree`, `--branch`, `--format json,html,txt,all`, `--output-dir`, `--offline`, `--save/--no-save`, `--limit`, `--refresh`. |
 | `droidtree history [ID]` | List saved reports, or show one by ID. Options: `--codename`, `--limit`, `--format json/txt/html`, `--output PATH`. |
@@ -182,6 +187,7 @@ While GitHub is searched (after choosing a codename) or branches/manifests are b
 ────────────────────────────────────────────────────────────────
  > Device tree: LineageOS/android_device_xiaomi_garnet  (branch: lineage-24.0)  --->
    Kernel dependencies (1)  --->
+   Device tree dependencies (1)  --->
    Vendor dependencies (1)  --->
    Hardware dependencies (1)  --->
    Dependency report (3 rows)  --->
@@ -193,11 +199,11 @@ While GitHub is searched (after choosing a codename) or branches/manifests are b
  ↑↓/jk Move   Enter Open/Select   Space Toggle   Esc/← Back   ? Help   s Save   q Quit
 ```
 
-- **Device tree** — radio list `(*)` / `( )` of discovered device tree repositories, plus a **Branch** entry to pick any branch of the selected device tree (branches load when opened, with Android version and latest commit). Changing the repository resets dependency slots because dependencies differ per tree; changing only its branch keeps them.
-- **Kernel / Vendor / Hardware / Other dependencies** — checkbox lists `[x]` / `[ ]`; `Space` includes or excludes a project.
-- **Project submenu** (`Enter` on a project) — toggle inclusion, choose **Branch** from a lazily loaded list (shows Android version, last commit date and subject), or choose an alternative **Repository** among discovered candidates (resets the branch to that repo's default). You can choose a different branch for every repository.
-- **Dependency report** — read-only view of detected dependencies with verification statuses.
-- **Save configuration** — writes `~/.droidtree/configs/<codename>.config.json` (a `DeviceConfig`: device tree, per-path repository, branch, enabled flag).
+- **Device tree** — radio list `(*)` / `( )` of discovered device tree repositories, plus a **Branch** entry to pick any branch of the selected device tree (branches load when opened, with Android version and latest commit). Selecting a different repository first asks **which branch to take**; after choosing it, dependencies for that tree/branch are discovered again and the project lists are rebuilt (shown behind the loading screen).
+- **Kernel / Device tree / Vendor / Hardware / Other dependencies** — separate checkbox lists `[x]` / `[ ]` per kind; `Space` includes or excludes a project. Unresolved dependencies with a suggested repository appear as disabled placeholder projects with branch `unset`; including one asks you to choose a branch first.
+- **Project submenu** (`Enter` on a project) — toggle inclusion, choose **Branch** from a lazily loaded list (shows Android version, last commit date and subject), or choose an alternative **Repository** among discovered candidates. Selecting a repository immediately asks which branch to take from it.
+- **Dependency report** — detected dependencies with verification statuses. `Enter`/click on a row opens the matching project so you can choose its repository and branch (including unresolved suggestions).
+- **Save configuration** — writes `~/.droidtree/configs/<codename>.config.json` (a `DeviceConfig`: device tree, per-path repository, branch, enabled flag). When an existing config is loaded, any newly discovered projects missing from it are added automatically, so stale configs with zero enabled projects are repaired instead of saving empty project lists.
 - **Save & generate local manifest** — saves the config and writes/updates the manifest XML (preserves an existing differing manifest, like `manifest`).
 - **Exit** — if modified, asks Yes / No / Cancel like `menuconfig`.
 
@@ -210,16 +216,27 @@ droidtree sync garnet --workspace . --config ~/.droidtree/configs/garnet.config.
 
 Explicit CLI flags (`--device-tree`, `--branch`, `--project`, `--exclude`) override the saved configuration. The UI state machine and text renderer live in `ui/menuconfig.py` and are unit tested without a terminal; `ui/curses_app.py` is the thin curses wrapper.
 
+## Auto Clone (with Progress)
+
+`droidtree clone <codename>` clones every repository in a manifest as a standalone git checkout — no initialized Android Repo workspace or `repo` tool required.
+
+- By default it uses `~/.droidtree/manifests/<codename>_local_manifest.xml` when it exists; pass `--manifest PATH` to use another XML, or omit it / pass `--config`, `--branch`, `--project`, `--refresh` to build the plan from GitHub first.
+- A dry run (`--dry-run`) prints the plan and changes nothing. Without `--yes` it asks for confirmation before creating directories. Existing unrelated files, non-git directories, or checkouts pointing at a different remote are reported as conflicts and block all cloning.
+- Existing matching git checkouts are fast-forward updated (`git fetch` + `git merge --ff-only`); checkouts with uncommitted changes are skipped untouched.
+- Each repository has its own Rich progress bar showing `git clone --progress` phases (counting/compressing/receiving objects, resolving deltas).
+- The manifest `<remote>` uses `fetch="https://github.com"` (no trailing slash), so composed repository URLs are clean single-slash GitHub URLs.
+
 ## Safety Model
 
-`manifest` and `sync` are built around "never harm the user's tree":
+`manifest`, `sync` and `clone` are built around "never harm the user's tree":
 
 - **Existing manifests are preserved** — if the target manifest exists and differs, the diff is shown and writing is refused (exit 1) unless `--force` is passed (`manifest`) or the user confirms / passes `--yes` (`sync`).
 - **Workspace verification** — `sync` requires a directory containing `.repo`; the workspace path is resolved and destination paths cannot escape it.
 - **Conflict detection** — planned paths are checked against existing git remotes, unrelated files, empty directories, the main manifest and other local manifests. Conflicts block all changes (no manifest writes, no sync).
 - **Existing git checkouts** — matched by normalised remote URL; uncommitted changes only produce a warning (nothing is discarded). Wrong remotes or non-git directories are conflicts and are never modified.
 - **Dry run** — `sync --dry-run` inspects and prints everything without writing files or executing anything.
-- **No repository scripts** — DroidTree only invokes the local `repo sync -c <paths>` command. It never executes `vendorsetup.sh`, extraction scripts, or any script downloaded from a repository, and never passes destructive flags such as `--force-sync`.
+- **Clone safety** — `clone` preflights every destination, refuses to touch unrelated directories or wrong-remote git checkouts, skips dirty checkouts instead of resetting them, and supports `--dry-run`.
+- **No repository scripts** — DroidTree only invokes the local `repo sync -c <paths>` command (and `git clone`/`fetch`/`merge --ff-only` for `clone`). It never executes `vendorsetup.sh`, extraction scripts, or any script downloaded from a repository, and never passes destructive flags such as `--force-sync`.
 - **Manifest validation** — repository names, destination paths, duplicate paths/repos and branch existence (when enabled) are validated before generation.
 
 ## Data, Cache and Rate Limits
@@ -274,7 +291,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (334 tests, no network needed)
+tests/                           # pytest suite (350 tests, no network needed)
 ```
 
 ## Development

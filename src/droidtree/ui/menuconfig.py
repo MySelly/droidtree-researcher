@@ -61,6 +61,16 @@ class EditableProject:
 
 
 @dataclass
+class TreeContext:
+    """Dependency data reloaded after changing the device tree or its branch."""
+
+    projects: list[ConfigProject] = field(default_factory=list)
+    project_candidates: dict[str, list[RepositoryCandidate]] = field(default_factory=dict)
+    dependency_rows: list[str] = field(default_factory=list)
+    dependency_targets: list[str | None] = field(default_factory=list)
+
+
+@dataclass
 class Dialog:
     title: str
     lines: list[str]
@@ -82,12 +92,13 @@ class RenderedScreen:
 ProjectGroups = tuple[tuple[str, str, tuple[DependencyKind, ...]], ...]
 GROUPS: ProjectGroups = (
     ("kernel", "Kernel dependencies", (DependencyKind.KERNEL,)),
+    ("device", "Device tree dependencies", (DependencyKind.DEVICE,)),
     ("vendor", "Vendor dependencies", (DependencyKind.VENDOR,)),
     ("hardware", "Hardware dependencies", (DependencyKind.HARDWARE,)),
     (
         "other",
         "Other dependencies",
-        (DependencyKind.DEVICE, DependencyKind.UNKNOWN, DependencyKind.PLATFORM),
+        (DependencyKind.UNKNOWN, DependencyKind.PLATFORM),
     ),
 )
 
@@ -109,9 +120,11 @@ class MenuConfigState:
         device_tree_candidates: list[RepositoryCandidate] | None = None,
         project_candidates: dict[str, list[RepositoryCandidate]] | None = None,
         dependency_rows: list[str] | None = None,
+        dependency_targets: list[str | None] | None = None,
         branch_loader: Callable[[str], list[BranchChoice]] | None = None,
         save_callback: Callable[[DeviceConfig], str] | None = None,
         manifest_callback: Callable[[DeviceConfig], str] | None = None,
+        tree_context_loader: Callable[[str, str | None], TreeContext] | None = None,
     ) -> None:
         self.codename = codename
         self.device_label = device_label
@@ -120,35 +133,13 @@ class MenuConfigState:
         self.device_tree = config.device_tree
         self.device_tree_branch = config.device_tree_branch
         self.device_tree_branches: list[BranchChoice] | None = None
+        self.device_tree_branches_repo: str | None = None
+        self.pending_device_tree: RepositoryCandidate | None = None
         self.loading_message: str | None = None
         self.project_candidates = {
             key.lower(): list(value) for key, value in (project_candidates or {}).items()
         }
-        self.projects: list[EditableProject] = []
-        for project in config.projects:
-            candidates = list(self.project_candidates.get(project.path.lower(), []))
-            if not any(
-                candidate.full_name.lower() == project.repository.lower()
-                for candidate in candidates
-            ):
-                candidates.insert(
-                    0,
-                    RepositoryCandidate(
-                        full_name=project.repository, detail="configured"
-                    ),
-                )
-            self.projects.append(
-                EditableProject(
-                    path=project.path,
-                    repository=project.repository,
-                    branch=project.branch,
-                    kind=project.kind,
-                    enabled=project.enabled,
-                    branch_source=project.branch_source,
-                    candidates=candidates,
-                    branches=None,
-                )
-            )
+        self.projects: list[EditableProject] = self._editable_projects(config.projects)
 
         self.device_tree_candidates = list(device_tree_candidates or [])
         if self.device_tree and not any(
@@ -164,11 +155,13 @@ class MenuConfigState:
                 ),
             )
         self.dependency_rows = list(dependency_rows or [])
+        self.dependency_targets = list(dependency_targets or [])
         self.branch_loader = branch_loader or (lambda _repo: [])
         self.save_callback = save_callback or (lambda _cfg: "Configuration saved.")
         self.manifest_callback = manifest_callback or (
             lambda _cfg: "Local manifest generation is not configured."
         )
+        self.tree_context_loader = tree_context_loader
 
         self.view_stack: list[ViewState] = [ViewState(ViewName.ROOT)]
         self.dialog: Dialog | None = None
@@ -177,6 +170,98 @@ class MenuConfigState:
         self.intro_lines: list[str] = []
 
     # ---------------------------------------------------------------- deriving
+
+    def _editable_projects(self, config_projects) -> list[EditableProject]:
+        projects: list[EditableProject] = []
+        for project in config_projects:
+            candidates = list(self.project_candidates.get(project.path.lower(), []))
+            if project.repository and not any(
+                candidate.full_name.lower() == project.repository.lower()
+                for candidate in candidates
+            ):
+                candidates.insert(
+                    0,
+                    RepositoryCandidate(
+                        full_name=project.repository, detail="configured"
+                    ),
+                )
+            projects.append(
+                EditableProject(
+                    path=project.path,
+                    repository=project.repository,
+                    branch=project.branch,
+                    kind=project.kind,
+                    enabled=project.enabled,
+                    branch_source=project.branch_source,
+                    candidates=candidates,
+                    branches=None,
+                )
+            )
+        return projects
+
+    def _project_for_target(self, target: str | None) -> EditableProject | None:
+        if not target:
+            return None
+        project = self._project(target)
+        if project is not None:
+            return project
+        lower = target.lower()
+        return next(
+            (item for item in self.projects if item.repository.lower() == lower),
+            None,
+        )
+
+    def _apply_tree_context(
+        self, repo_name: str, branch: str | None, context: TreeContext
+    ) -> None:
+        self.device_tree = repo_name
+        self.device_tree_branch = branch
+        self.project_candidates = {
+            key.lower(): list(value)
+            for key, value in context.project_candidates.items()
+        }
+        self.dependency_rows = list(context.dependency_rows)
+        self.dependency_targets = list(context.dependency_targets)
+        self.projects = self._editable_projects(context.projects)
+
+    def _apply_device_tree_selection(self, repo_name: str, branch: str | None) -> bool:
+        changed_repo = repo_name.lower() != self.device_tree.lower()
+        changed_branch = branch != self.device_tree_branch
+        if not changed_repo and not changed_branch:
+            self.status_message = "Device tree unchanged."
+            return True
+        if self.tree_context_loader is not None:
+            self.loading_message = (
+                f"Loading dependencies for {repo_name} ({branch or 'default'})…"
+            )
+            try:
+                context = self.tree_context_loader(repo_name, branch)
+            except Exception as exc:  # noqa: BLE001 - shown in a dialog
+                self.dialog = Dialog(
+                    "Device tree reload failed",
+                    [str(exc)],
+                    options=["OK"],
+                    kind="message",
+                )
+                return False
+            finally:
+                self.loading_message = None
+            self._apply_tree_context(repo_name, branch, context)
+            self.status_message = (
+                f"Selected {repo_name} @ {branch or 'unknown'}; dependency projects reloaded."
+            )
+            return True
+        if changed_repo:
+            self.projects = []
+        self.device_tree = repo_name
+        self.device_tree_branch = branch
+        self.status_message = (
+            f"Device tree changed to {repo_name} @ {branch or 'unknown'}; dependency slots "
+            "were reset. Reopen menuconfig to configure the new dependencies."
+            if changed_repo
+            else f"Selected branch '{branch}' for {repo_name}."
+        )
+        return True
 
     def to_config(self) -> DeviceConfig:
         return DeviceConfig(
@@ -314,15 +399,22 @@ class MenuConfigState:
         if view.name is ViewName.DEVICE_TREE_BRANCH_LIST:
             if not self.device_tree_branches:
                 return []
+            target_repo = view.context or self.device_tree
+            marker_branch = self.device_tree_branch
+            if (
+                self.pending_device_tree is not None
+                and self.pending_device_tree.full_name.lower() == target_repo.lower()
+            ):
+                marker_branch = self.pending_device_tree.default_branch
             entries = []
             for branch in self.device_tree_branches:
-                marker = "(*)" if branch.name == self.device_tree_branch else "( )"
+                marker = "(*)" if branch.name == marker_branch else "( )"
                 suffix = f"  {branch.label}" if branch.label else ""
                 entries.append(
                     Entry(
                         branch.name,
                         f"{marker} {branch.name}{suffix}",
-                        help=f"Select branch '{branch.name}' for {self.device_tree}.",
+                        help=f"Select branch '{branch.name}' for {target_repo}.",
                     )
                 )
             return entries
@@ -335,7 +427,7 @@ class MenuConfigState:
                     Entry(
                         project.path,
                         f"{check} {project.path} -> {project.repository}  "
-                        f"(branch: {project.branch})  --->",
+                        f"(branch: {project.branch or 'unset'})  --->",
                         help=(
                             "Enter: configure repository/branch. Space: include or exclude "
                             "this project."
@@ -357,7 +449,7 @@ class MenuConfigState:
                 ),
                 Entry(
                     "branch",
-                    f"Branch: {project.branch}  --->",
+                    f"Branch: {project.branch or '(choose branch)'}  --->",
                     help=f"Choose the branch for {project.repository} (loaded when opened).",
                 ),
                 Entry(
@@ -405,7 +497,7 @@ class MenuConfigState:
                 )
             return entries
 
-        # DEPENDENCIES: read-only rows
+        # DEPENDENCIES: rows link to editable projects where possible
         if not self.dependency_rows:
             return [
                 Entry(
@@ -415,15 +507,33 @@ class MenuConfigState:
                     selectable=False,
                 )
             ]
-        return [
-            Entry(
-                f"row:{index}",
-                row,
-                help="Read-only dependency information. Press Esc or Enter to go back.",
-                selectable=False,
+        entries = []
+        for index, row in enumerate(self.dependency_rows):
+            target = (
+                self.dependency_targets[index]
+                if index < len(self.dependency_targets)
+                else None
             )
-            for index, row in enumerate(self.dependency_rows)
-        ]
+            project = self._project_for_target(target)
+            if project is not None:
+                help_text = (
+                    f"Enter: configure repository and branch for '{project.path}' "
+                    f"({project.repository})."
+                )
+            else:
+                help_text = (
+                    "No editable project for this dependency; choose a repository "
+                    "manually with --project or from a group above."
+                )
+            entries.append(
+                Entry(
+                    f"dep:{index}",
+                    row,
+                    help=help_text,
+                    selectable=project is not None,
+                )
+            )
+        return entries
 
     def current_index(self) -> int:
         entries = self.entries()
@@ -482,6 +592,8 @@ class MenuConfigState:
             return
         if key in ("ESC", "LEFT", "BACKSPACE"):
             if len(self.view_stack) > 1:
+                if view.name is ViewName.DEVICE_TREE_BRANCH_LIST:
+                    self.pending_device_tree = None
                 self.view_stack.pop()
             else:
                 self._request_exit()
@@ -492,6 +604,31 @@ class MenuConfigState:
         if key in ("ENTER", "RIGHT"):
             self._handle_enter(entries)
 
+    def _toggle_project_enabled(self, project: EditableProject) -> None:
+        if project.enabled:
+            project.enabled = False
+            self.status_message = f"Disabled project '{project.path}'."
+            return
+        if not project.branch:
+            self.status_message = (
+                f"Choose a branch for {project.repository} to include '{project.path}'."
+            )
+            if self._load_branches(project):
+                current = next(
+                    (
+                        i
+                        for i, branch in enumerate(project.branches or [])
+                        if branch.name == project.branch
+                    ),
+                    0,
+                )
+                self.view_stack.append(
+                    ViewState(ViewName.BRANCH_LIST, context=project.path, index=current)
+                )
+            return
+        project.enabled = True
+        self.status_message = f"Enabled project '{project.path}'."
+
     def _handle_space(self, entries: list[Entry]) -> None:
         view = self.view_stack[-1]
         if not entries:
@@ -499,20 +636,13 @@ class MenuConfigState:
         index = self.current_index()
         if view.name is ViewName.PROJECT_LIST:
             project = self._group_projects(view.context or "other")[index]
-            project.enabled = not project.enabled
-            self.status_message = (
-                f"{'Enabled' if project.enabled else 'Disabled'} project '{project.path}'."
-            )
+            self._toggle_project_enabled(project)
         elif view.name is ViewName.PROJECT_DETAIL:
             entry = entries[index]
             if entry.key == "enabled":
                 project = self._project(view.context)
                 if project is not None:
-                    project.enabled = not project.enabled
-                    self.status_message = (
-                        f"{'Enabled' if project.enabled else 'Disabled'} project "
-                        f"'{project.path}'."
-                    )
+                    self._toggle_project_enabled(project)
 
     def _handle_enter(self, entries: list[Entry]) -> None:
         view = self.view_stack[-1]
@@ -549,7 +679,10 @@ class MenuConfigState:
         if view.name is ViewName.DEVICE_TREE:
             key = entries[index].key
             if key == "device_tree_branch":
-                if self._load_device_tree_branches():
+                self.pending_device_tree = None
+                if self._load_device_tree_branches(
+                    self.device_tree, self.device_tree_branch
+                ):
                     branches = self.device_tree_branches or []
                     current = next(
                         (
@@ -560,7 +693,11 @@ class MenuConfigState:
                         0,
                     )
                     self.view_stack.append(
-                        ViewState(ViewName.DEVICE_TREE_BRANCH_LIST, index=current)
+                        ViewState(
+                            ViewName.DEVICE_TREE_BRANCH_LIST,
+                            context=self.device_tree,
+                            index=current,
+                        )
                     )
                 return
             candidate = next(
@@ -571,18 +708,32 @@ class MenuConfigState:
                 ),
                 self.device_tree_candidates[min(index, len(self.device_tree_candidates) - 1)],
             )
-            if candidate.full_name.lower() != self.device_tree.lower():
-                self.device_tree = candidate.full_name
-                self.device_tree_branch = candidate.default_branch
-                self.device_tree_branches = None
-                self.projects = []
-                self.status_message = (
-                    f"Device tree changed to {candidate.full_name}; dependency slots were "
-                    "reset. Save/generate or reopen menuconfig to configure the new dependencies."
-                )
-            else:
+            if candidate.full_name.lower() == self.device_tree.lower():
+                self.pending_device_tree = None
                 self.status_message = "Device tree unchanged."
-            self.view_stack.pop()
+                self.view_stack.pop()
+                return
+            # Ask which branch to use for the newly selected repository.
+            self.pending_device_tree = candidate
+            if self._load_device_tree_branches(
+                candidate.full_name, candidate.default_branch
+            ):
+                branches = self.device_tree_branches or []
+                current = next(
+                    (
+                        i
+                        for i, branch in enumerate(branches)
+                        if branch.name == candidate.default_branch
+                    ),
+                    0,
+                )
+                self.view_stack.append(
+                    ViewState(
+                        ViewName.DEVICE_TREE_BRANCH_LIST,
+                        context=candidate.full_name,
+                        index=current,
+                    )
+                )
             return
 
         if view.name is ViewName.PROJECT_LIST:
@@ -598,10 +749,7 @@ class MenuConfigState:
                 return
             key = entries[index].key
             if key == "enabled":
-                project.enabled = not project.enabled
-                self.status_message = (
-                    f"{'Enabled' if project.enabled else 'Disabled'} project '{project.path}'."
-                )
+                self._toggle_project_enabled(project)
             elif key == "branch":
                 if self._load_branches(project):
                     current = next(
@@ -634,9 +782,19 @@ class MenuConfigState:
             if project is None or not project.branches:
                 return
             choice = project.branches[index]
+            was_unset = not project.branch
             project.branch = choice.name
             project.branch_source = "override"
-            self.status_message = f"Selected branch '{choice.name}' for {project.repository}."
+            if was_unset and not project.enabled:
+                project.enabled = True
+                self.status_message = (
+                    f"Selected branch '{choice.name}' for {project.repository}; "
+                    f"project '{project.path}' enabled."
+                )
+            else:
+                self.status_message = (
+                    f"Selected branch '{choice.name}' for {project.repository}."
+                )
             self.view_stack.pop()
             return
 
@@ -644,11 +802,15 @@ class MenuConfigState:
             if not self.device_tree_branches:
                 return
             choice = self.device_tree_branches[index]
-            self.device_tree_branch = choice.name
-            self.status_message = (
-                f"Selected branch '{choice.name}' for {self.device_tree}."
-            )
-            self.view_stack.pop()
+            target_repo = view.context or self.device_tree
+            changed_repo = target_repo.lower() != self.device_tree.lower()
+            if self._apply_device_tree_selection(target_repo, choice.name):
+                self.pending_device_tree = None
+                self.device_tree_branches = None
+                self.device_tree_branches_repo = None
+                self.view_stack.pop()  # close branch list
+                if changed_repo and self.view_stack[-1].name is ViewName.DEVICE_TREE:
+                    self.view_stack.pop()  # return to root after switching tree
             return
 
         if view.name is ViewName.REPO_LIST:
@@ -658,20 +820,47 @@ class MenuConfigState:
             candidate = project.candidates[index]
             if candidate.full_name.lower() != project.repository.lower():
                 project.repository = candidate.full_name
-                if candidate.default_branch:
-                    project.branch = candidate.default_branch
+                project.branch = candidate.default_branch or ""
                 project.branch_source = "default"
                 project.branches = None
                 self.status_message = (
-                    f"Selected repository '{candidate.full_name}' for '{project.path}' "
-                    f"(branch: {project.branch})."
+                    f"Selected repository '{candidate.full_name}' for '{project.path}'"
                 )
+                self.view_stack.pop()  # back to project detail
+                # Ask which branch to take from the new repository.
+                if self._load_branches(project):
+                    branches = project.branches or []
+                    current = next(
+                        (
+                            i
+                            for i, branch in enumerate(branches)
+                            if branch.name == project.branch
+                        ),
+                        0,
+                    )
+                    self.view_stack.append(
+                        ViewState(ViewName.BRANCH_LIST, context=project.path, index=current)
+                    )
             else:
                 self.status_message = "Repository unchanged."
-            self.view_stack.pop()
+                self.view_stack.pop()
             return
 
         if view.name is ViewName.DEPENDENCIES:
+            key = entries[index].key
+            if key.startswith("dep:"):
+                dep_index = int(key.split(":", 1)[1])
+                target = (
+                    self.dependency_targets[dep_index]
+                    if dep_index < len(self.dependency_targets)
+                    else None
+                )
+                project = self._project_for_target(target)
+                if project is not None:
+                    self.view_stack.append(
+                        ViewState(ViewName.PROJECT_DETAIL, context=project.path, index=0)
+                    )
+                    return
             self.view_stack.pop()
 
     def _fetch_branch_choices(
@@ -708,13 +897,19 @@ class MenuConfigState:
         project.branches = choices
         return True
 
-    def _load_device_tree_branches(self) -> bool:
-        if self.device_tree_branches is not None:
+    def _load_device_tree_branches(
+        self, repo_name: str, current_branch: str | None
+    ) -> bool:
+        if (
+            self.device_tree_branches is not None
+            and self.device_tree_branches_repo == repo_name.lower()
+        ):
             return True
-        choices = self._fetch_branch_choices(self.device_tree, self.device_tree_branch)
+        choices = self._fetch_branch_choices(repo_name, current_branch)
         if choices is None:
             return False
         self.device_tree_branches = choices
+        self.device_tree_branches_repo = repo_name.lower()
         return True
 
     # ---------------------------------------------------------------- actions
@@ -780,6 +975,10 @@ class MenuConfigState:
         lines.append(
             "Mouse: click an entry to open/activate it, click dialog buttons, "
             "and use the scroll wheel to move."
+        )
+        lines.append(
+            "Dependency report rows open the matching project so you can pick its "
+            "repository and branch; selecting a repository asks for a branch."
         )
         self.dialog = Dialog("Help", lines, options=["OK"], kind="message")
 

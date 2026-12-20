@@ -154,6 +154,7 @@ def make_state(**kwargs):
             "[Kernel] [Verified] kernel/xiaomi/sm7435 → LineageOS/android_kernel_xiaomi_sm7435",
             "[Vendor] [Inferred] vendor/xiaomi/garnet → TheMuppets/proprietary_vendor_xiaomi_garnet",
         ],
+        dependency_targets=["kernel/xiaomi/sm7435", "vendor/xiaomi/garnet"],
         branch_loader=branch_loader,
         save_callback=save_cb,
         manifest_callback=manifest_cb,
@@ -411,7 +412,7 @@ def test_navigation_toggle_checkbox_and_branch_selection() -> None:
     assert state.to_config().projects[0].branch == "lineage-23.0"
     assert state.to_config().projects[0].branch_source == "override"
 
-    # Repository selection resets the branch to the candidate default.
+    # Repository selection asks which branch to take from the new repository.
     state.handle_key("DOWN")
     assert state.view_stack[-1].index == 2
     state.handle_key("ENTER")
@@ -419,10 +420,19 @@ def test_navigation_toggle_checkbox_and_branch_selection() -> None:
     assert any("someone/kernel_xiaomi_sm7435" in e.label for e in state.entries())
     state.handle_key("DOWN")
     state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.BRANCH_LIST
     project = state.to_config().projects[0]
     assert project.repository == "someone/kernel_xiaomi_sm7435"
-    assert project.branch == "main"
+    assert project.branch == "main"  # default shown until a branch is chosen
     assert project.branch_source == "default"
+    branch_labels = [entry.label for entry in state.entries()]
+    assert branch_labels[0].startswith("(*) main")
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
+    project = state.to_config().projects[0]
+    assert project.branch == "lineage-24.0"
+    assert project.branch_source == "override"
 
     # Esc returns up the hierarchy.
     state.handle_key("ESC")
@@ -448,7 +458,7 @@ def test_branch_loader_error_shows_dialog() -> None:
     assert state.dialog is None
 
 
-def test_device_tree_selection_resets_projects() -> None:
+def test_device_tree_selection_asks_for_branch() -> None:
     state, _, _ = make_state()
     enter_entry(state, "device_tree")
     assert state.view_stack[-1].name is ViewName.DEVICE_TREE
@@ -457,13 +467,30 @@ def test_device_tree_selection_resets_projects() -> None:
     assert labels[1].startswith("( ) someone/android_device_xiaomi_garnet")
     state.handle_key("DOWN")
     state.handle_key("ENTER")
+    # Selecting a different tree asks which branch to take first.
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    assert state.pending_device_tree is not None
+    labels = [entry.label for entry in state.entries()]
+    assert labels[0].startswith("(*) main")
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")
     config = state.to_config()
     assert config.device_tree == "someone/android_device_xiaomi_garnet"
-    assert config.device_tree_branch == "main"
-    assert config.projects == []
+    assert config.device_tree_branch == "lineage-24.0"
+    assert config.projects == []  # no reload callback supplied
     assert state.dirty is True
-    assert "reset" in state.status_message
     assert state.view_stack[-1].name is ViewName.ROOT
+
+    # Cancelling the branch prompt keeps the old device tree and projects.
+    other, _, _ = make_state()
+    enter_entry(other, "device_tree")
+    other.handle_key("DOWN")
+    other.handle_key("ENTER")
+    assert other.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    other.handle_key("ESC")
+    assert other.view_stack[-1].name is ViewName.DEVICE_TREE
+    assert other.device_tree == "LineageOS/android_device_xiaomi_garnet"
+    assert len(other.projects) == 2
 
 
 def test_save_and_generate_actions() -> None:
@@ -547,8 +574,13 @@ def test_help_dialog_and_dependency_report() -> None:
     assert state.view_stack[-1].name is ViewName.DEPENDENCIES
     rows = [entry.label for entry in state.entries()]
     assert rows[0].startswith("[Kernel] [Verified]")
-    assert all(entry.selectable is False for entry in state.entries())
+    assert all(entry.selectable is True for entry in state.entries())
     state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
+    assert state.view_stack[-1].context == "kernel/xiaomi/sm7435"
+    state.handle_key("ESC")
+    assert state.view_stack[-1].name is ViewName.DEPENDENCIES
+    state.handle_key("ESC")
     assert state.view_stack[-1].name is ViewName.ROOT
 
 
@@ -998,3 +1030,295 @@ def test_map_mouse_tokens() -> None:
     if button5:
         assert map_mouse(button5, 3, 4) == ("WHEEL_DOWN", 3, 4)
     assert map_mouse(0, 0, 0) is None
+
+
+# ---------------------------------------------------- dependency & tree fixes
+
+
+def test_config_from_plan_includes_unresolved_and_merges_missing() -> None:
+    from droidtree.core.device_config import merge_config_with_plan
+
+    plan = ManifestPlan(
+        codename="garnet",
+        device_tree="LineageOS/android_device_xiaomi_garnet",
+        device_tree_branch="lineage-24.0",
+        projects=[
+            ManifestProject(
+                path="device/xiaomi/garnet",
+                name="LineageOS/android_device_xiaomi_garnet",
+                revision="lineage-24.0",
+                kind=DependencyKind.DEVICE,
+                status="device tree",
+            ),
+            ManifestProject(
+                path="kernel/xiaomi/sm7435",
+                name="LineageOS/android_kernel_xiaomi_sm7435",
+                revision="lineage-24.0",
+                kind=DependencyKind.KERNEL,
+                status="verified",
+            ),
+        ],
+    )
+    report = DependencyReport(
+        repository=plan.device_tree,
+        branch="lineage-24.0",
+        dependencies=[
+            Dependency(
+                kind=DependencyKind.KERNEL,
+                target_path="kernel/xiaomi/sm7435",
+                repository="LineageOS/android_kernel_xiaomi_sm7435",
+                matched_repository=make_repo("LineageOS/android_kernel_xiaomi_sm7435"),
+                status=MatchStatus.VERIFIED,
+            ),
+            Dependency(
+                kind=DependencyKind.HARDWARE,
+                target_path="hardware/nothing/dolby",
+                suggested_repository="crdroidandroid/android_hardware_nothing_dolby",
+                status=MatchStatus.UNRESOLVED,
+            ),
+        ],
+    )
+    config = config_from_plan(plan, report)
+    assert [project.path for project in config.projects] == [
+        "kernel/xiaomi/sm7435",
+        "hardware/nothing/dolby",
+    ]
+    unresolved = config.projects[1]
+    assert unresolved.enabled is False
+    assert unresolved.branch == ""
+    assert unresolved.branch_source == "unresolved"
+    assert unresolved.repository == "crdroidandroid/android_hardware_nothing_dolby"
+
+    # An existing config with zero projects is repaired from the fresh plan.
+    stale = DeviceConfig(
+        codename="garnet",
+        device_tree="LineageOS/android_device_xiaomi_garnet",
+        device_tree_branch="lineage-24.0",
+        projects=[],
+    )
+    repaired = merge_config_with_plan(stale, config)
+    assert [project.path for project in repaired.projects] == [
+        "kernel/xiaomi/sm7435",
+        "hardware/nothing/dolby",
+    ]
+
+    # Explicit user choices are preserved when merging.
+    custom = DeviceConfig(
+        codename="garnet",
+        device_tree="LineageOS/android_device_xiaomi_garnet",
+        device_tree_branch="lineage-24.0",
+        projects=[
+            ConfigProject(
+                path="kernel/xiaomi/sm7435",
+                repository="someone/android_kernel_xiaomi_sm7435",
+                branch="lineage-23.0",
+                kind=DependencyKind.KERNEL,
+                enabled=False,
+            )
+        ],
+    )
+    merged = merge_config_with_plan(custom, config)
+    assert len(merged.projects) == 2
+    assert merged.projects[0].repository == "someone/android_kernel_xiaomi_sm7435"
+    assert merged.projects[0].branch == "lineage-23.0"
+    assert merged.projects[0].enabled is False
+    assert merged.projects[1].path == "hardware/nothing/dolby"
+
+    # A different device tree is not merged with the other tree's projects.
+    other = stale.model_copy(update={"device_tree": "someone/android_device_xiaomi_garnet"})
+    assert merge_config_with_plan(other, config).projects == []
+
+
+def test_dependency_groups_are_separated_by_kind() -> None:
+    config = DeviceConfig(
+        codename="garnet",
+        device_tree="LineageOS/android_device_xiaomi_garnet",
+        device_tree_branch="lineage-24.0",
+        projects=[
+            ConfigProject(
+                path="kernel/xiaomi/sm7435",
+                repository="LineageOS/android_kernel_xiaomi_sm7435",
+                branch="lineage-24.0",
+                kind=DependencyKind.KERNEL,
+            ),
+            ConfigProject(
+                path="device/xiaomi/garnet-common",
+                repository="LineageOS/android_device_xiaomi_garnet-common",
+                branch="lineage-24.0",
+                kind=DependencyKind.DEVICE,
+            ),
+            ConfigProject(
+                path="vendor/xiaomi/garnet",
+                repository="TheMuppets/proprietary_vendor_xiaomi_garnet",
+                branch="lineage-24.0",
+                kind=DependencyKind.VENDOR,
+            ),
+            ConfigProject(
+                path="hardware/xiaomi",
+                repository="LineageOS/android_hardware_xiaomi",
+                branch="lineage-24.0",
+                kind=DependencyKind.HARDWARE,
+            ),
+        ],
+    )
+    state, _, _ = make_state(config=config)
+    labels = [entry.label for entry in state.entries()]
+    assert "Kernel dependencies (1)  --->" in labels
+    assert "Device tree dependencies (1)  --->" in labels
+    assert "Vendor dependencies (1)  --->" in labels
+    assert "Hardware dependencies (1)  --->" in labels
+    assert not any(label.startswith("Other dependencies") for label in labels)
+    enter_entry(state, "group:device")
+    assert [p.path for p in state._group_projects("device")] == [
+        "device/xiaomi/garnet-common"
+    ]
+
+
+def test_unresolved_dependency_branch_prompt_from_report() -> None:
+    config = DeviceConfig(
+        codename="garnet",
+        device_tree="LineageOS/android_device_xiaomi_garnet",
+        device_tree_branch="lineage-24.0",
+        projects=[
+            ConfigProject(
+                path="hardware/nothing/dolby",
+                repository="crdroidandroid/android_hardware_nothing_dolby",
+                branch="",
+                kind=DependencyKind.HARDWARE,
+                enabled=False,
+                branch_source="unresolved",
+            )
+        ],
+    )
+    state, _, _ = make_state(
+        config=config,
+        dependency_rows=[
+            "[Hardware] [Unresolved] hardware/nothing/dolby → "
+            "crdroidandroid/android_hardware_nothing_dolby"
+        ],
+        dependency_targets=["hardware/nothing/dolby"],
+    )
+    enter_entry(state, "dependency_report")
+    entry = state.entries()[0]
+    assert entry.selectable is True
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
+    assert state.view_stack[-1].context == "hardware/nothing/dolby"
+    assert any("(choose branch)" in entry.label for entry in state.entries())
+
+    # Enabling a project without a branch asks for a branch first.
+    state.view_stack[-1].index = 0
+    state.handle_key("SPACE")
+    assert state.view_stack[-1].name is ViewName.BRANCH_LIST
+    assert state.to_config().projects[0].enabled is False
+    state.handle_key("ENTER")  # first loaded branch (lineage-24.0)
+    assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
+    project = state.to_config().projects[0]
+    assert project.enabled is True
+    assert project.branch == "lineage-24.0"
+    assert project.branch_source == "override"
+
+
+def test_device_tree_change_reloads_dependency_projects() -> None:
+    from droidtree.ui.menuconfig import TreeContext
+
+    holder: dict[str, object] = {}
+    calls: list[tuple[str, str | None, str | None]] = []
+
+    def tree_loader(repo_name: str, branch: str | None) -> TreeContext:
+        calls.append((repo_name, branch, holder["state"].loading_message))
+        return TreeContext(
+            projects=[
+                ConfigProject(
+                    path="kernel/new/foo",
+                    repository="someone/android_kernel_new_foo",
+                    branch=branch or "main",
+                    kind=DependencyKind.KERNEL,
+                )
+            ],
+            project_candidates={
+                "kernel/new/foo": [
+                    RepositoryCandidate(
+                        full_name="someone/android_kernel_new_foo",
+                        default_branch=branch or "main",
+                    )
+                ]
+            },
+            dependency_rows=["[Kernel] [Verified] kernel/new/foo → someone/android_kernel_new_foo"],
+            dependency_targets=["kernel/new/foo"],
+        )
+
+    state, _, _ = make_state(tree_context_loader=tree_loader)
+    holder["state"] = state
+    enter_entry(state, "device_tree")
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    state.handle_key("DOWN")  # lineage-24.0 (main is inserted as current value first)
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.ROOT
+    assert calls and calls[0][0] == "someone/android_device_xiaomi_garnet"
+    assert calls[0][1] == "lineage-24.0"
+    assert calls[0][2] and "Loading dependencies" in calls[0][2]
+    config = state.to_config()
+    assert config.device_tree == "someone/android_device_xiaomi_garnet"
+    assert config.device_tree_branch == "lineage-24.0"
+    assert [project.path for project in config.projects] == ["kernel/new/foo"]
+    assert state.dependency_rows == [
+        "[Kernel] [Verified] kernel/new/foo → someone/android_kernel_new_foo"
+    ]
+    assert state.loading_message is None
+    assert "reloaded" in state.status_message
+
+
+def test_device_tree_branch_change_reloads_current_tree() -> None:
+    from droidtree.ui.menuconfig import TreeContext
+
+    calls: list[tuple[str, str | None]] = []
+
+    def tree_loader(repo_name: str, branch: str | None) -> TreeContext:
+        calls.append((repo_name, branch))
+        return TreeContext(
+            projects=[
+                ConfigProject(
+                    path="kernel/xiaomi/sm7435",
+                    repository="LineageOS/android_kernel_xiaomi_sm7435",
+                    branch=branch or "lineage-24.0",
+                    kind=DependencyKind.KERNEL,
+                )
+            ],
+            dependency_rows=["row"],
+            dependency_targets=["kernel/xiaomi/sm7435"],
+        )
+
+    state, _, _ = make_state(tree_context_loader=tree_loader)
+    enter_entry(state, "device_tree")
+    state.view_stack[-1].index = len(state.entries()) - 1  # Branch entry
+    state.handle_key("ENTER")
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE_BRANCH_LIST
+    state.handle_key("DOWN")  # lineage-23.0
+    state.handle_key("ENTER")
+    assert calls == [("LineageOS/android_device_xiaomi_garnet", "lineage-23.0")]
+    assert state.device_tree_branch == "lineage-23.0"
+    assert state.view_stack[-1].name is ViewName.DEVICE_TREE
+    assert [p.path for p in state.to_config().projects] == ["kernel/xiaomi/sm7435"]
+
+
+def test_repository_selection_branch_lookup_failure_shows_dialog() -> None:
+    def loader(repo_name):
+        if "someone/" in repo_name:
+            raise RuntimeError("repository not found")
+        return [BranchChoice(name="lineage-24.0", label="")]
+
+    state, _, _ = make_state(branch_loader=loader)
+    enter_entry(state, "group:kernel")
+    state.handle_key("ENTER")
+    state.handle_key("DOWN")
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")  # Repository entry
+    assert state.view_stack[-1].name is ViewName.REPO_LIST
+    state.handle_key("DOWN")
+    state.handle_key("ENTER")  # someone/kernel...
+    assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
+    assert state.dialog is not None and state.dialog.title == "Branch lookup failed"
+    assert state.to_config().projects[0].repository == "someone/kernel_xiaomi_sm7435"

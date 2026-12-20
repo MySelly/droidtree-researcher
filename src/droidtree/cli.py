@@ -69,11 +69,13 @@ app = typer.Typer(
 console = Console()
 err_console = Console(stderr=True)
 
+from droidtree.commands.cloning import register as _register_cloning  # noqa: E402
 from droidtree.commands.menuconfig import register as _register_menuconfig  # noqa: E402
 from droidtree.commands.reporting import register as _register_reporting  # noqa: E402
 
 _register_reporting(app)
 _register_menuconfig(app)
+_register_cloning(app)
 
 
 def _version_callback(value: bool) -> None:

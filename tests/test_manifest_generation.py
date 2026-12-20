@@ -237,7 +237,7 @@ def test_build_plan_with_overrides_and_selections(tmp_path) -> None:
     assert root.tag == "manifest"
     remotes = root.findall("remote")
     assert len(remotes) == 1
-    assert remotes[0].attrib["fetch"] == "https://github.com/"
+    assert remotes[0].attrib["fetch"] == "https://github.com"
     remote_name = remotes[0].attrib["name"]
     projects = root.findall("project")
     assert len(projects) == 4
