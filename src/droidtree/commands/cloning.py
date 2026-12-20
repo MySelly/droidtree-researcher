@@ -165,6 +165,12 @@ def clone_cmd(
     refresh: bool = typer.Option(
         False, "--refresh", help="Ignore cached GitHub responses and refetch."
     ),
+    depth: int | None = typer.Option(
+        None,
+        "--depth",
+        min=1,
+        help="Shallow clone depth (for example 1) to save time and disk space.",
+    ),
 ) -> None:
     """Automatically clone all repositories of a device manifest with progress."""
     try:
@@ -273,7 +279,9 @@ def clone_cmd(
             TimeElapsedColumn(),
             console=console,
         ) as progress:
-            messages = execute_clone(plan, progress_factory=progress_factory)
+            messages = execute_clone(
+                plan, progress_factory=progress_factory, depth=depth
+            )
     except CloneError as exc:
         err_console.print(f"[red]Clone failed:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from None

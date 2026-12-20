@@ -261,7 +261,10 @@ def _git_output(args: list[str], cwd: Path | None = None) -> str:
 
 
 def update_checkout(
-    project: CloneProject, destination: Path, progress: ProgressCallback | None = None
+    project: CloneProject,
+    destination: Path,
+    progress: ProgressCallback | None = None,
+    depth: int | None = None,
 ) -> str:
     """Fetch and fast-forward an existing matching checkout without discarding work."""
     progress = progress or (lambda _phase, _pct: None)
@@ -269,8 +272,12 @@ def update_checkout(
         progress("Skipped (local changes)", 100)
         return f"Skipped '{project.path}': existing checkout has uncommitted changes."
     progress("Fetching", None)
+    fetch_args = ["git", "fetch", "--progress"]
+    if depth is not None:
+        fetch_args.extend(["--depth", str(depth)])
+    fetch_args.extend(["origin", project.revision])
     run_git(
-        ["git", "fetch", "--progress", "origin", project.revision],
+        fetch_args,
         cwd=destination,
         progress=progress,
     )
@@ -300,6 +307,7 @@ def clone_project(
     update: bool = False,
     progress: ProgressCallback | None = None,
     runner: ProjectRunner | None = None,
+    depth: int | None = None,
 ) -> str:
     """Clone or update one project, reporting progress through the callback."""
     destination = workspace.expanduser().resolve() / project.path
@@ -308,20 +316,15 @@ def clone_project(
         return runner(project, destination, update, callback)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if update:
-        return update_checkout(project, destination, callback)
+        return update_checkout(project, destination, callback, depth=depth)
     callback("Cloning", 0)
-    run_git(
-        [
-            "git",
-            "clone",
-            "--progress",
-            "--branch",
-            project.revision,
-            project.url,
-            str(destination),
-        ],
-        progress=callback,
+    clone_args = ["git", "clone", "--progress"]
+    if depth is not None:
+        clone_args.extend(["--depth", str(depth), "--single-branch"])
+    clone_args.extend(
+        ["--branch", project.revision, project.url, str(destination)]
     )
+    run_git(clone_args, progress=callback)
     callback("Done", 100)
     return f"Cloned '{project.path}' ({project.repository} @ {project.revision})."
 
@@ -331,6 +334,7 @@ def execute_clone(
     *,
     progress_factory: Callable[[CloneItem], ProgressCallback] | None = None,
     runner: ProjectRunner | None = None,
+    depth: int | None = None,
 ) -> list[str]:
     """Execute all non-conflicting clone/update items in order."""
     messages: list[str] = []
@@ -348,6 +352,7 @@ def execute_clone(
                 update=item.action is CloneAction.UPDATE,
                 progress=callback,
                 runner=runner,
+                depth=depth,
             )
         )
     return messages

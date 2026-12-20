@@ -106,7 +106,7 @@ droidtree history 1 --format html --output /tmp/report.html
 | `droidtree manifest <codename>` | Build and validate `local_manifest.xml`. Options: `--config PATH`, `--device-tree`, `--branch owner/name=branch`, `--project path=owner/name`, `--exclude path`, `--output`, `--print`, `--force`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree sync <codename>` | Inspect an Android Repo workspace, install the local manifest with approval, and run `repo sync`. Options: `--workspace`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--yes`, `--dry-run`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree menuconfig [codename]` | Kernel-style interactive TUI (`curses`) to configure the device tree, dependency repositories and branches, then save a `.config`-like JSON and generate the local manifest. Omit `<codename>` to start at a help/start screen listing saved configs and an "Enter a device codename…" option. Options: `--config`, `--device-tree`, `--limit`, `--refresh`. |
-| `droidtree clone <codename>` | Automatically `git clone` / update every repository of a manifest with progress bars. Uses `~/.droidtree/manifests/<codename>_local_manifest.xml` when present, or builds the plan from GitHub (or pass `--manifest PATH`). Options: `--workspace/-w`, `--manifest/-m`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--dry-run`, `--yes/-y`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
+| `droidtree clone <codename>` | Automatically `git clone` / update every repository of a manifest with progress bars. Uses `~/.droidtree/manifests/<codename>_local_manifest.xml` when present, or builds the plan from GitHub (or pass `--manifest PATH`). Options: `--workspace/-w`, `--manifest/-m`, `--config`, `--device-tree`, `--branch`, `--project`, `--exclude`, `--depth N`, `--dry-run`, `--yes/-y`, `--verify-branches/--no-verify-branches`, `--limit`, `--refresh`. |
 | `droidtree roms <codename>` | Research ROM support and classify community builds, unofficial ports and related source repos. Options: `--limit`, `--offline`, `--refresh`. |
 | `droidtree report <codename>` | Generate JSON/HTML/TXT reports and save to SQLite. Options: `--device-tree`, `--branch`, `--format json,html,txt,all`, `--output-dir`, `--offline`, `--save/--no-save`, `--limit`, `--refresh`. |
 | `droidtree history [ID]` | List saved reports, or show one by ID. Options: `--codename`, `--limit`, `--format json/txt/html`, `--output PATH`. |
@@ -224,6 +224,7 @@ Explicit CLI flags (`--device-tree`, `--branch`, `--project`, `--exclude`) overr
 - A dry run (`--dry-run`) prints the plan and changes nothing. Without `--yes` it asks for confirmation before creating directories. Existing unrelated files, non-git directories, or checkouts pointing at a different remote are reported as conflicts and block all cloning.
 - Existing matching git checkouts are fast-forward updated (`git fetch` + `git merge --ff-only`); checkouts with uncommitted changes are skipped untouched.
 - Each repository has its own Rich progress bar showing `git clone --progress` phases (counting/compressing/receiving objects, resolving deltas).
+- Pass `--depth 1` for shallow single-branch clones (much faster and smaller for large Android/kernel/vendor repositories).
 - The manifest `<remote>` uses `fetch="https://github.com"` (no trailing slash), so composed repository URLs are clean single-slash GitHub URLs.
 
 ## Safety Model
@@ -291,7 +292,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (351 tests, no network needed)
+tests/                           # pytest suite (352 tests, no network needed)
 ```
 
 ## Development

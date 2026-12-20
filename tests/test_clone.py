@@ -243,7 +243,7 @@ def test_clone_command_dry_run_and_execute(tmp_path, monkeypatch) -> None:
 
     calls = []
 
-    def fake_execute(plan, progress_factory=None, runner=None):
+    def fake_execute(plan, progress_factory=None, runner=None, depth=None):
         for item in plan.items:
             cb = progress_factory(item) if progress_factory else (lambda *_: None)
             cb("Receiving objects", 50)
@@ -288,3 +288,29 @@ def test_manifest_remote_url_composes_project_urls_without_double_slash() -> Non
     resolved = join_remote_url(remote.attrib["fetch"], project.attrib["name"])
     assert resolved == "https://github.com/LineageOS/android_device_xiaomi_garnet"
     assert "github.com//" not in resolved
+
+
+def test_clone_depth_builds_shallow_git_arguments(tmp_path, monkeypatch) -> None:
+    from droidtree.core import clone as clone_module
+
+    calls = []
+
+    def fake_run_git(args, *, cwd=None, progress=None):
+        calls.append(args)
+        if progress:
+            progress("Receiving objects", 100)
+        return ""
+
+    monkeypatch.setattr(clone_module, "run_git", fake_run_git)
+    project = CloneProject(
+        path="device/xiaomi/garnet",
+        repository="LineageOS/android_device_xiaomi_garnet",
+        url="https://github.com/LineageOS/android_device_xiaomi_garnet",
+        revision="lineage-24.0",
+    )
+    clone_module.clone_project(project, tmp_path, depth=1)
+    assert calls
+    args = calls[0]
+    assert "--depth" in args and args[args.index("--depth") + 1] == "1"
+    assert "--single-branch" in args
+    assert "--branch" in args and args[args.index("--branch") + 1] == "lineage-24.0"
