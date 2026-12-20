@@ -70,6 +70,10 @@ class TreeContext:
     dependency_targets: list[str | None] = field(default_factory=list)
 
 
+class ManifestOverwriteRequired(Exception):
+    """Raised by the manifest callback when an existing manifest differs."""
+
+
 @dataclass
 class Dialog:
     title: str
@@ -124,6 +128,7 @@ class MenuConfigState:
         branch_loader: Callable[[str], list[BranchChoice]] | None = None,
         save_callback: Callable[[DeviceConfig], str] | None = None,
         manifest_callback: Callable[[DeviceConfig], str] | None = None,
+        manifest_overwrite_callback: Callable[[DeviceConfig], str] | None = None,
         tree_context_loader: Callable[[str, str | None], TreeContext] | None = None,
     ) -> None:
         self.codename = codename
@@ -161,6 +166,7 @@ class MenuConfigState:
         self.manifest_callback = manifest_callback or (
             lambda _cfg: "Local manifest generation is not configured."
         )
+        self.manifest_overwrite_callback = manifest_overwrite_callback
         self.tree_context_loader = tree_context_loader
 
         self.view_stack: list[ViewState] = [ViewState(ViewName.ROOT)]
@@ -938,10 +944,25 @@ class MenuConfigState:
     def _generate_manifest(self) -> None:
         if not self._save_config(show_dialog=False):
             return
+        self._run_manifest(force=False)
+
+    def _run_manifest(self, *, force: bool) -> None:
         self.loading_message = "Generating local manifest…"
         try:
-            message = self.manifest_callback(self.to_config())
-        except Exception as exc:  # noqa: BLE001 - shown in a dialog
+            if force and self.manifest_overwrite_callback is not None:
+                message = self.manifest_overwrite_callback(self.to_config())
+            else:
+                message = self.manifest_callback(self.to_config())
+        except ManifestOverwriteRequired as exc:
+            self.dialog = Dialog(
+                "Overwrite local manifest?",
+                [str(exc)],
+                options=["Yes", "No"],
+                selected=0,
+                kind="manifest_overwrite",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - shown to a dialog
             self.dialog = Dialog(
                 "Manifest generation failed", [str(exc)], options=["OK"], kind="message"
             )
@@ -980,6 +1001,10 @@ class MenuConfigState:
             "Dependency report rows open the matching project so you can pick its "
             "repository and branch; selecting a repository asks for a branch."
         )
+        lines.append(
+            "If a local manifest already exists and differs, generation asks "
+            "whether to overwrite it instead of failing."
+        )
         self.dialog = Dialog("Help", lines, options=["OK"], kind="message")
 
     def _handle_dialog_key(self, key: str) -> None:
@@ -1005,6 +1030,11 @@ class MenuConfigState:
                         self.exit_requested = True
                 elif choice == "No":
                     self.exit_requested = True
+            elif kind == "manifest_overwrite":
+                if choice == "Yes":
+                    self._run_manifest(force=True)
+                else:
+                    self.status_message = "Existing local manifest preserved."
 
 
 @dataclass

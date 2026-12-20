@@ -32,6 +32,7 @@ from droidtree.core.evaluation import evaluate_discovery
 from droidtree.core.github import GitHubClient, GitHubError
 from droidtree.models.manifest import ManifestWriteStatus
 from droidtree.ui.menuconfig import (
+    ManifestOverwriteRequired,
     MenuConfigState,
     SavedConfig,
     TreeContext,
@@ -213,26 +214,36 @@ def _run_config_session(
                         dependency_targets=dependency_row_targets(tree_report),
                     )
 
-                def manifest_callback(cfg) -> str:
+                def write_manifest(cfg, *, force: bool) -> str:
                     plan2 = apply_config_to_plan(cfg, client, evaluated, verify_branches=False)
                     if plan2.conflicts:
                         lines = ["Manifest not generated due to conflicts:"]
                         lines.extend(f"- {conflict}" for conflict in plan2.conflicts)
                         return "\n".join(lines)
                     target = settings.manifests_dir / f"{clean}_local_manifest.xml"
-                    result = save_manifest(plan2, target, force=False)
+                    result = save_manifest(plan2, target, force=force)
                     if result.status is ManifestWriteStatus.UNCHANGED:
                         return f"Local manifest unchanged: {result.path}"
                     if result.status is ManifestWriteStatus.REFUSED:
+                        raise ManifestOverwriteRequired(
+                            f"Existing manifest differs: {result.path}\n"
+                            "Overwrite it with the newly generated manifest?"
+                        )
+                    if force:
                         return (
-                            f"Existing manifest differs and was preserved: {result.path}\n"
-                            f"Run 'droidtree manifest {clean} --config {cfg_path} --force' "
-                            "to overwrite."
+                            f"Local manifest overwritten: {result.path}\n"
+                            f"Projects: {len(plan2.projects)}"
                         )
                     return (
                         f"Local manifest written: {result.path}\n"
                         f"Projects: {len(plan2.projects)}"
                     )
+
+                def manifest_callback(cfg) -> str:
+                    return write_manifest(cfg, force=False)
+
+                def manifest_overwrite_callback(cfg) -> str:
+                    return write_manifest(cfg, force=True)
 
                 return MenuConfigState(
                     codename=clean,
@@ -252,6 +263,7 @@ def _run_config_session(
                     branch_loader=branch_loader,
                     save_callback=save_callback,
                     manifest_callback=manifest_callback,
+                    manifest_overwrite_callback=manifest_overwrite_callback,
                     tree_context_loader=tree_context_loader,
                 )
 

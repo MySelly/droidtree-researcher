@@ -1322,3 +1322,57 @@ def test_repository_selection_branch_lookup_failure_shows_dialog() -> None:
     assert state.view_stack[-1].name is ViewName.PROJECT_DETAIL
     assert state.dialog is not None and state.dialog.title == "Branch lookup failed"
     assert state.to_config().projects[0].repository == "someone/kernel_xiaomi_sm7435"
+
+
+def test_manifest_overwrite_asks_confirmation_yes_no() -> None:
+    from droidtree.ui.menuconfig import ManifestOverwriteRequired, handle_mouse
+
+    calls: list[str] = []
+
+    def manifest_cb(config):
+        calls.append("normal")
+        raise ManifestOverwriteRequired(
+            "Existing manifest differs: /tmp/garnet_local_manifest.xml\n"
+            "Overwrite it with the newly generated manifest?"
+        )
+
+    def overwrite_cb(config):
+        calls.append("overwrite")
+        return "Local manifest overwritten: /tmp/garnet_local_manifest.xml\nProjects: 2"
+
+    state, _, _ = make_state(
+        manifest_callback=manifest_cb,
+        manifest_overwrite_callback=overwrite_cb,
+    )
+    enter_entry(state, "generate")
+    assert state.dialog is not None
+    assert state.dialog.title == "Overwrite local manifest?"
+    assert state.dialog.kind == "manifest_overwrite"
+    assert state.dialog.options == ["Yes", "No"]
+    assert "Existing manifest differs" in state.dialog.lines[0]
+    assert calls == ["normal"]
+
+    # Choosing No preserves the existing manifest and makes no overwrite call.
+    state.handle_key("RIGHT")
+    assert state.dialog.selected == 1
+    state.handle_key("ENTER")
+    assert state.dialog is None
+    assert state.status_message == "Existing local manifest preserved."
+    assert calls == ["normal"]  # No did not retry generation
+
+    # Choosing Yes overwrites and shows the normal manifest result dialog.
+    state.handle_key("ENTER")  # generate again
+    assert state.dialog is not None and state.dialog.kind == "manifest_overwrite"
+    state.handle_key("ENTER")  # default option Yes
+    assert calls == ["normal", "normal", "overwrite"]
+    assert state.dialog is not None and state.dialog.title == "Local manifest"
+    assert any("overwritten" in line for line in state.dialog.lines)
+
+    # Mouse click on Yes works the same way.
+    state.handle_key("ENTER")  # close result dialog
+    state.handle_key("ENTER")  # generate -> overwrite prompt
+    screen = render_screen(state, width=100, height=24)
+    yes_span = next(span for span in screen.option_spans if span[3] == 0)
+    assert handle_mouse(state, screen, "CLICK", yes_span[1], yes_span[0]) is True
+    assert calls[-1] == "overwrite"
+    assert state.dialog is not None and state.dialog.title == "Local manifest"

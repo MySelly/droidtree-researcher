@@ -204,7 +204,7 @@ While GitHub is searched (after choosing a codename) or branches/manifests are b
 - **Project submenu** (`Enter` on a project) — toggle inclusion, choose **Branch** from a lazily loaded list (shows Android version, last commit date and subject), or choose an alternative **Repository** among discovered candidates. Selecting a repository immediately asks which branch to take from it.
 - **Dependency report** — detected dependencies with verification statuses. `Enter`/click on a row opens the matching project so you can choose its repository and branch (including unresolved suggestions).
 - **Save configuration** — writes `~/.droidtree/configs/<codename>.config.json` (a `DeviceConfig`: device tree, per-path repository, branch, enabled flag). When an existing config is loaded, any newly discovered projects missing from it are added automatically, so stale configs with zero enabled projects are repaired instead of saving empty project lists.
-- **Save & generate local manifest** — saves the config and writes/updates the manifest XML (preserves an existing differing manifest, like `manifest`).
+- **Save & generate local manifest** — saves the config and writes/updates the manifest XML. If an existing manifest differs, a **Yes / No** dialog asks whether to overwrite it; choosing No preserves the existing file.
 - **Exit** — if modified, asks Yes / No / Cancel like `menuconfig`.
 
 The saved configuration can be consumed non-interactively:
@@ -291,7 +291,7 @@ src/droidtree/
 │   ├── menuconfig.py            # pure menuconfig state machine + text renderer
 │   └── curses_app.py            # thin curses front-end
 └── utils/
-tests/                           # pytest suite (350 tests, no network needed)
+tests/                           # pytest suite (351 tests, no network needed)
 ```
 
 ## Development
